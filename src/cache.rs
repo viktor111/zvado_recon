@@ -5,22 +5,24 @@
 //! cannot be read counts as empty, and is written anew.
 
 use std::collections::HashMap;
-use std::fs;
-use std::io::{self, Read, Write};
+use std::io;
 use std::path::{Path, PathBuf};
 use std::sync::Mutex;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use std::time::Duration;
 
 use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
+
+use crate::files::{self, now};
 
 /// How the files are laid out. Raised when a change would make an older file
 /// mean something else, which is then ignored.
 const FORMAT: u32 = 1;
 
-/// Largest file that is read back, in bytes.
-const MAX_FILE: u64 = 64 * 1024 * 1024;
+/// For what may be a day old. Somewhat less than that, or a run at the same
+/// time each day would find the answers of the day before.
+pub const DAILY: Duration = Duration::from_secs(20 * 3600);
 
 #[derive(Serialize, Deserialize)]
 struct File<T> {
@@ -89,9 +91,7 @@ impl<T: Clone + Serialize + DeserializeOwned> Cache<T> {
             format: FORMAT,
             entries,
         })?;
-        // The error by itself does not say what it is about.
-        write(path, &json)
-            .map_err(|error| io::Error::new(error.kind(), format!("{}: {error}", path.display())))
+        files::write(path, &json)
     }
 
     /// An entry from the future was written while the clock was wrong, and
@@ -102,70 +102,18 @@ impl<T: Clone + Serialize + DeserializeOwned> Cache<T> {
     }
 }
 
-fn now() -> u64 {
-    SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map_or(0, |since| since.as_secs())
-}
-
 fn read<T: DeserializeOwned>(path: &Path) -> HashMap<String, Entry<T>> {
-    let read = || -> io::Result<File<T>> {
-        let mut json = Vec::new();
-        fs::File::open(path)?
-            .take(MAX_FILE)
-            .read_to_end(&mut json)?;
-        Ok(serde_json::from_slice(&json)?)
-    };
+    let read = || -> io::Result<File<T>> { Ok(serde_json::from_slice(&files::read(path)?)?) };
     match read() {
         Ok(file) if file.format == FORMAT => file.entries,
         _ => HashMap::new(),
     }
 }
 
-/// Writes the file under another name first, so that a run that is cut short
-/// leaves the earlier file and never half of one.
-fn write(path: &Path, json: &[u8]) -> io::Result<()> {
-    if let Some(dir) = path.parent() {
-        // The files say what was looked up, which is the owner's business.
-        let mut made = fs::DirBuilder::new();
-        made.recursive(true);
-        #[cfg(unix)]
-        std::os::unix::fs::DirBuilderExt::mode(&mut made, 0o700);
-        made.create(dir)?;
-    }
-    let unfinished = path.with_extension(format!("{}.tmp", std::process::id()));
-    let mut options = fs::OpenOptions::new();
-    options.write(true).create(true).truncate(true);
-    #[cfg(unix)]
-    std::os::unix::fs::OpenOptionsExt::mode(&mut options, 0o600);
-    options
-        .open(&unfinished)
-        .and_then(|mut file| file.write_all(json))
-        .and_then(|()| fs::rename(&unfinished, path))
-        .inspect_err(|_| {
-            let _ = fs::remove_file(&unfinished);
-        })
-}
-
-/// Where the cache is kept unless told otherwise, as each system has it.
-pub fn default_dir() -> Option<PathBuf> {
-    let from_env = |name: &str| {
-        std::env::var_os(name)
-            .map(PathBuf::from)
-            .filter(|path| path.is_absolute())
-    };
-    let base = if cfg!(windows) {
-        from_env("LOCALAPPDATA")
-    } else if cfg!(target_os = "macos") {
-        from_env("HOME").map(|home| home.join("Library/Caches"))
-    } else {
-        from_env("XDG_CACHE_HOME").or_else(|| from_env("HOME").map(|home| home.join(".cache")))
-    };
-    base.map(|base| base.join("zrecon"))
-}
-
 #[cfg(test)]
 mod tests {
+    use std::fs;
+
     use super::*;
     use crate::testing::TempDir;
 

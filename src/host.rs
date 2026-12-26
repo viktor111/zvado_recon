@@ -121,6 +121,12 @@ impl Report {
         self.error.is_none() && self.vulns.iter().all(|vuln| vuln.exploited == Some(false))
     }
 
+    /// Whether the address belongs to a CDN and not to the target.
+    pub fn is_cdn(&self) -> bool {
+        let cdn = self.network.as_ref().and_then(Network::cdn);
+        cdn.is_some() || self.tags.iter().any(|tag| tag == "cdn")
+    }
+
     pub fn in_tier(&self, tier: Tier) -> usize {
         self.vulns.iter().filter(|vuln| vuln.status == tier).count()
     }
@@ -347,9 +353,8 @@ fn report(target: &str, host: Option<&Host>, vulns: &HashMap<CveId, Vuln>) -> Re
 /// What to know about the address before reading on.
 fn address_notes(report: &Report) -> Vec<String> {
     let mut notes = Vec::new();
-    let cdn = report.network.as_ref().and_then(Network::cdn);
-    let tagged = report.tags.iter().any(|tag| tag == "cdn");
-    if cdn.is_some() || tagged {
+    if report.is_cdn() {
+        let cdn = report.network.as_ref().and_then(Network::cdn);
         let owner = cdn.map_or("a CDN".to_string(), |name| format!("{name}, a CDN"));
         notes.push(format!(
             "The address belongs to {owner}. What is listed is the CDN's own, and not \

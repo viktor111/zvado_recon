@@ -8,14 +8,11 @@
 
 use std::collections::BTreeMap;
 use std::path::Path;
-use std::time::Duration;
 
 use serde::{Deserialize, Serialize};
 
-use crate::cache::Cache;
+use crate::cache::{Cache, DAILY};
 use crate::http::Api;
-
-const LIFETIME: Duration = Duration::from_secs(24 * 3600);
 
 /// Most pages that are read from Cert Spotter for one domain. Each counts
 /// against what it answers per hour.
@@ -77,7 +74,7 @@ impl CertLogs {
             crtsh_base: crtsh.1.to_string(),
             certspotter: certspotter.0,
             certspotter_base: certspotter.1.to_string(),
-            cache: Cache::open(cache_dir, "certlogs", LIFETIME),
+            cache: Cache::open(cache_dir, "certlogs", DAILY),
         }
     }
 

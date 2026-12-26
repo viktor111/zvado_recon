@@ -46,6 +46,7 @@ zrecon ip example.com --all-addresses       # every address of the name
 zrecon ip -f servers.txt -o table           # targets from a file, one row each
 zrecon domain example.com                   # its subdomains, and where they lead
 zrecon domain example.com -o table          # one row per subdomain
+zrecon domain example.com --diff            # only what changed since last time
 zrecon cve CVE-2021-44228 CVE-2024-3094     # what is known of these CVEs
 trivy image nginx | zrecon cve -f -         # rank what another scanner found
 zrecon cve -f report.txt -o json            # for scripts
@@ -64,11 +65,12 @@ zrecon cve -f report.txt -o json            # for scripts
 | `-f, --file <PATH>` | | Read more targets or CVEs from a file; `-` reads stdin |
 | `--all-addresses` | | `ip` only: look up all addresses of a name (at most 16), and not only the first |
 | `--limit <N>` | 500 | `domain` only: most names to check for each domain, those with the newest certificates first |
+| `-d, --diff` | | Show only what changed since the last run with this option (see [Changes](#changes)) |
 | `-a, --all` | | Show everything on the cards, and not only the most urgent |
 | `-o, --output <FORMAT>` | `card` | `card`, `table` or `json` |
 | `-t, --timeout <SECONDS>` | 10 | Time allowed for each request; crt.sh, which is slow, always has at least 45 |
 | `-r, --retries <N>` | 1 | Extra attempts for a request that fails |
-| `--no-cache` | | Ask the sources anew, and keep nothing of what they say |
+| `--no-cache` | | Ask the sources anew, and do not cache what they say |
 
 ## Domains
 
@@ -109,6 +111,47 @@ A card for each address with exploited CVEs or a high EPSS score follows.
   only names with a certificate that is still valid, and answers about 10 such
   requests per hour without an account. A note says when this happened.
 
+## Changes
+
+With `--diff`, a target is compared with how it was at the last run with
+`--diff`, and only what changed is shown:
+
+```
+$ zrecon domain example.com --diff
+╭─ example.com ──────────────────────────────────────────────────── 4 CHANGES ─╮
+│ Since     2026-12-25 06:12:33 UTC, 1 day ago                                 │
+│ New       CVE-2021-44228           exploited  on 192.0.2.7                   │
+│           staging-new.example.com  online  → 192.0.2.7                       │
+│           port 8443                on 192.0.2.7                              │
+│ Gone      old.example.com  online → gone                                     │
+╰──────────────────────────────────────────────────────────────────────────────╯
+
+1 target compared: 1 changed
+```
+
+The first run has nothing to compare with, and shows everything as usual.
+After that, the exit code is 0 when nothing changed and 1 when something did,
+which suits a daily cron job:
+
+```
+zrecon domain example.com --diff > changes.txt || mail -s "example.com changed" me < changes.txt
+```
+
+- Ports, software, CVEs, addresses and names are compared. A CVE that was
+  there before is shown again only when it has become more urgent: when its
+  EPSS score passed 10%, or when it is now exploited.
+- When a source fails, what it would have said counts as unknown, not as gone.
+  The run exits with 1, and the next one compares with the last answer.
+- Names that once led somewhere are checked at every run, even if they are in
+  no certificate log any more.
+- An address that a target used to have is remembered for 30 days, so that
+  names that take turns between addresses do not look new every time. The
+  addresses of CDNs do not count for a domain.
+- `zrecon cve --diff` follows CVEs: list the ones that concern you, and it
+  tells you when one becomes exploited.
+- The sources are not live, and answers are cached for up to 20 hours. More
+  than one run a day shows little more.
+
 ## How CVEs are ranked
 
 | Shown as | Status | Meaning |
@@ -130,6 +173,9 @@ while, so a note names them.
 | 1 | One is, or a target could not be looked up, or no source could say whether a CVE is exploited |
 | 2 | Usage error, or the results could not be written |
 
+With `--diff`, a target that was looked up before counts as fine when nothing
+changed, even if a CVE there is exploited.
+
 This makes `zrecon` usable as a check in cron or CI:
 
 ```
@@ -143,12 +189,12 @@ note on stderr and does not change the exit code.
 
 | Source | Gives | Refreshed | Kept for |
 |---|---|---|---|
-| [Shodan InternetDB](https://internetdb.shodan.io) | Ports, software, host names, CVEs of an address | Weekly | 1 day |
-| [Shodan CVEDB](https://cvedb.shodan.io) | CVSS, description | Daily | 1 day |
+| [Shodan InternetDB](https://internetdb.shodan.io) | Ports, software, host names, CVEs of an address | Weekly | 20 hours |
+| [Shodan CVEDB](https://cvedb.shodan.io) | CVSS, description | Daily | 20 hours |
 | [EPSS](https://www.first.org/epss/) | How likely a CVE is to be exploited | Daily | 12 hours |
 | [CISA KEV](https://www.cisa.gov/known-exploited-vulnerabilities-catalog) | Which CVEs are exploited | As they are found | 6 hours |
 | [RIPEstat](https://stat.ripe.net) | The network of an address | | 7 days |
-| [crt.sh](https://crt.sh), else [Cert Spotter](https://sslmate.com/ct_search_api/) | The names under a domain | Continuously | 1 day |
+| [crt.sh](https://crt.sh), else [Cert Spotter](https://sslmate.com/ct_search_api/) | The names under a domain | Continuously | 20 hours |
 
 KEV is read from [the copy CISA keeps on GitHub](https://github.com/cisagov/kev-data),
 and from cisa.gov when that fails. When KEV or EPSS does not answer, CVEDB is
@@ -167,6 +213,11 @@ are never sent.
 **The cache** is in `~/.cache/zrecon` (`~/Library/Caches/zrecon` on macOS,
 `%LOCALAPPDATA%\zrecon` on Windows), readable by you alone on Linux and macOS.
 It can be deleted at any time.
+
+**What `--diff` compares with** is in `~/.local/state/zrecon`
+(`~/Library/Application Support/zrecon` on macOS,
+`%LOCALAPPDATA%\zrecon\state` on Windows), in one file per target. Deleting a
+file makes the next run the first one for that target.
 
 ## Limitations
 

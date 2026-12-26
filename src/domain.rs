@@ -5,7 +5,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::net::IpAddr;
 
 use futures_util::future::join_all;
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 
 use crate::Sources;
 use crate::dns::Answer;
@@ -67,7 +67,7 @@ const TELLING: &[&str] = &[
 const MADE_UP: &str = "zrecon-made-up-name";
 
 /// What became of a name.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Serialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
 #[serde(rename_all = "kebab-case")]
 pub enum State {
     /// It leads to an address on the internet.
@@ -181,9 +181,15 @@ pub fn parse(input: &str) -> Result<String, String> {
     }
 }
 
-/// Looks up `domain`, checking at most `limit` names. Returns the report and
-/// notes on sources that did not answer.
-pub async fn look_up(sources: &Sources, domain: &str, limit: usize) -> (Report, Vec<String>) {
+/// Looks up `domain`, checking at most `limit` names, and those of
+/// `remembered` in any case, whether or not a certificate log has them now.
+/// Returns the report and notes on sources that did not answer.
+pub async fn look_up(
+    sources: &Sources,
+    domain: &str,
+    limit: usize,
+    remembered: &[String],
+) -> (Report, Vec<String>) {
     let logged = match sources.certlogs.names(domain).await {
         Ok(logged) => logged,
         Err(error) => return (Report::failed(domain, error), Vec::new()),
@@ -196,6 +202,13 @@ pub async fn look_up(sources: &Sources, domain: &str, limit: usize) -> (Report, 
     let mut under: Vec<(String, Certificates)> = certificates.into_iter().collect();
     under.sort_by(|a, b| b.1.until.cmp(&a.1.until).then_with(|| a.0.cmp(&b.0)));
     names.extend(under.into_iter().map(|(name, found)| (name, Some(found))));
+    let remembered: BTreeSet<&str> = remembered.iter().map(String::as_str).collect();
+    let logged_names: BTreeSet<&str> = names.iter().map(|(name, _)| name.as_str()).collect();
+    let others: Vec<(String, Option<Certificates>)> = remembered
+        .difference(&logged_names)
+        .map(|name| (name.to_string(), None))
+        .collect();
+    names.extend(others);
 
     let made_up = format!("{MADE_UP}.{domain}");
     let (names, any_name) = tokio::join!(
@@ -204,7 +217,7 @@ pub async fn look_up(sources: &Sources, domain: &str, limit: usize) -> (Report, 
                 .into_iter()
                 .enumerate()
                 .map(async |(index, (name, found))| {
-                    let answer = match index < limit {
+                    let answer = match index < limit || remembered.contains(name.as_str()) {
                         true => Some(sources.dns.addresses(&name).await),
                         false => None,
                     };
@@ -223,15 +236,16 @@ pub async fn look_up(sources: &Sources, domain: &str, limit: usize) -> (Report, 
              online need not be in use."
         ));
     }
-    notes.extend(name_notes(&names, limit));
+    notes.extend(name_notes(&names));
 
     let (hosts, source_notes) = hosts(sources, &names).await;
     let mut names: Vec<Name> = names.into_iter().map(|(name, _)| name).collect();
     names.sort_by(|a, b| a.state.cmp(&b.state).then_with(|| a.name.cmp(&b.name)));
 
     // With no answer about any name, nothing was found out.
-    let unsure = names.iter().filter(|name| name.state == State::Unsure);
-    let error = (unsure.count() == names.len().min(limit))
+    let error = names
+        .iter()
+        .all(|name| matches!(name.state, State::Unsure | State::Skipped))
         .then(|| "the DNS answered about none of the names".to_string());
     let report = Report {
         domain: domain.to_string(),
@@ -287,7 +301,7 @@ fn is_telling(name: &str, domain: &str) -> bool {
         .any(|word| TELLING.contains(&word))
 }
 
-fn name_notes(names: &[(Name, Option<String>)], limit: usize) -> Vec<String> {
+fn name_notes(names: &[(Name, Option<String>)]) -> Vec<String> {
     let mut notes = Vec::new();
     let reasons: Vec<&String> = names
         .iter()
@@ -299,10 +313,14 @@ fn name_notes(names: &[(Name, Option<String>)], limit: usize) -> Vec<String> {
             count(reasons.len(), "name")
         ));
     }
-    if names.len() > limit {
+    let skipped = names
+        .iter()
+        .filter(|(name, _)| name.state == State::Skipped);
+    let skipped = skipped.count();
+    if skipped > 0 {
         notes.push(format!(
             "{} left out, the ones with the oldest certificates (--limit).",
-            match names.len() - limit {
+            match skipped {
                 1 => "1 name was".to_string(),
                 more => format!("{more} names were"),
             }
@@ -431,7 +449,7 @@ mod tests {
     #[tokio::test]
     async fn names_are_followed_to_their_addresses() {
         let (server, sources) = setup(&NAMES).await;
-        let (report, _) = look_up(&sources, "site.test", 100).await;
+        let (report, _) = look_up(&sources, "site.test", 100, &[]).await;
         assert_eq!(report.error, None);
         let states: Vec<(&str, State)> = report
             .names
@@ -475,7 +493,7 @@ mod tests {
     #[tokio::test]
     async fn the_limit_keeps_the_domain_and_the_newest() {
         let (_server, sources) = setup(&NAMES).await;
-        let (report, _) = look_up(&sources, "site.test", 2).await;
+        let (report, _) = look_up(&sources, "site.test", 2, &[]).await;
         let skipped = report.in_state(State::Skipped).count();
         let checked: Vec<&str> = report
             .names
@@ -497,7 +515,7 @@ mod tests {
         server.answer("/crtsh/json", 200, &crtsh(&["www.site.test"]));
         let made_up = format!("{MADE_UP}.site.test");
         let dns = name_server(&[(&made_up, "A", "1.1.1.1"), ("site.test", "A", "1.1.1.1")]).await;
-        let (report, _) = look_up(&sources_with_dns(&server, dns), "site.test", 9).await;
+        let (report, _) = look_up(&sources_with_dns(&server, dns), "site.test", 9, &[]).await;
         assert!(
             report.notes[0].starts_with("Made-up names"),
             "{:?}",
@@ -511,11 +529,11 @@ mod tests {
         server.answer("/crtsh/json", 200, &crtsh(&["www.site.test"]));
         let dns = name_server(&[("site.test", "FAILS", ""), ("www.site.test", "FAILS", "")]).await;
         let sources = sources_with_dns(&server, dns);
-        assert!(!look_up(&sources, "site.test", 9).await.0.is_fine());
+        assert!(!look_up(&sources, "site.test", 9, &[]).await.0.is_fine());
 
         server.replace("/crtsh/json", 403, "");
         server.answer("/certspotter/v1/issuances", 403, "");
-        let (report, _) = look_up(&sources, "other.test", 9).await;
+        let (report, _) = look_up(&sources, "other.test", 9, &[]).await;
         assert!(report.error.unwrap().starts_with("crt.sh answered 403"));
     }
 }

@@ -4,14 +4,11 @@
 
 use std::net::IpAddr;
 use std::path::Path;
-use std::time::Duration;
 
 use serde::{Deserialize, Serialize};
 
-use crate::cache::Cache;
+use crate::cache::{Cache, DAILY};
 use crate::http::Api;
-
-const LIFETIME: Duration = Duration::from_secs(24 * 3600);
 
 /// What was seen at one address.
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
@@ -41,7 +38,7 @@ impl InternetDb {
         InternetDb {
             api,
             base: base.to_string(),
-            cache: Cache::open(cache_dir, "internetdb", LIFETIME),
+            cache: Cache::open(cache_dir, "internetdb", DAILY),
         }
     }
 

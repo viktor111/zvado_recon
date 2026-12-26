@@ -4,18 +4,15 @@
 //! Refreshed daily, and free for non-commercial use.
 
 use std::path::Path;
-use std::time::Duration;
 
 use futures_util::future::join_all;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
 use super::Answers;
-use crate::cache::Cache;
+use crate::cache::{Cache, DAILY};
 use crate::cve::CveId;
 use crate::http::Api;
-
-const LIFETIME: Duration = Duration::from_secs(24 * 3600);
 
 /// Most CVEs that are asked about in one run. CVEDB takes them one by one,
 /// and is run for everyone at no charge.
@@ -77,7 +74,7 @@ impl CveDb {
         CveDb {
             api,
             base: base.to_string(),
-            cache: Cache::open(cache_dir, "cvedb", LIFETIME),
+            cache: Cache::open(cache_dir, "cvedb", DAILY),
         }
     }
 

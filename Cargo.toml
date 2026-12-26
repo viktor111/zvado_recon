@@ -1,6 +1,6 @@
 [package]
 name = "zvado_recon"
-version = "0.2.0"
+version = "0.3.0"
 edition = "2024"
 description = "zrecon: look up what public sources know of an IP address, a domain or a CVE, and rank the vulnerabilities by what to fix first"
 license = "MIT OR Apache-2.0"

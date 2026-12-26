@@ -4,7 +4,7 @@
 use std::cmp::Ordering;
 use std::collections::HashMap;
 
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 
 use crate::cve::CveId;
 use crate::sources::cvedb::{CveDb, Details};
@@ -16,7 +16,7 @@ use crate::sources::kev::{Entry, Kev};
 pub const HIGH_EPSS: f64 = 0.1;
 
 /// How urgent a CVE is. The order is from most to least.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "kebab-case")]
 pub enum Tier {
     /// In the KEV catalog: it is being used in attacks, or was.

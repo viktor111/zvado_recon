@@ -3,8 +3,10 @@
 
 mod cache;
 mod cve;
+mod diff;
 mod dns;
 mod domain;
+mod files;
 mod host;
 mod http;
 mod output;
@@ -23,8 +25,10 @@ use std::time::Duration;
 
 use anyhow::{Context, Result, bail};
 use clap::{Args, Parser, Subcommand, ValueEnum};
+use serde::Serialize;
 
 use crate::cve::CveId;
+use crate::diff::{Store, Subject, Unsaved};
 use crate::dns::Dns;
 use crate::host::Request;
 use crate::http::{Api, Settings};
@@ -57,7 +61,8 @@ const CRTSH_TIMEOUT: Duration = Duration::from_secs(45);
 /// the certificate logs.
 ///
 /// Exits with 0 when no CVE is known to be exploited, 1 when one is or when
-/// that could not be found out, and 2 on a usage error.
+/// that could not be found out, and 2 on a usage error. With --diff, what was
+/// looked up before counts as fine when nothing changed.
 #[derive(Parser)]
 #[command(name = "zrecon", version)]
 struct Cli {
@@ -116,6 +121,10 @@ struct Common {
     #[arg(short, long, global = true)]
     all: bool,
 
+    /// Show only what changed since the last run with this option
+    #[arg(short, long, global = true)]
+    diff: bool,
+
     /// Output format
     #[arg(short, long, global = true, value_enum, default_value_t = Format::Card)]
     output: Format,
@@ -128,7 +137,7 @@ struct Common {
     #[arg(short, long, global = true, default_value_t = 1, value_name = "N", value_parser = clap::value_parser!(u32).range(..=10))]
     retries: u32,
 
-    /// Ask the sources anew, and keep nothing of what they say
+    /// Ask the sources anew, and do not cache what they say
     #[arg(long, global = true)]
     no_cache: bool,
 }
@@ -224,6 +233,7 @@ impl Drop for StatusLine {
 }
 
 /// What a run comes to.
+#[derive(Default)]
 struct Outcome {
     /// Goes to stdout.
     text: String,
@@ -231,6 +241,8 @@ struct Outcome {
     notes: Vec<String>,
     /// Whether nothing is known to be exploited, and nothing in doubt.
     fine: bool,
+    /// What the next run with `--diff` compares with.
+    unsaved: Vec<Unsaved>,
 }
 
 fn main() -> ExitCode {
@@ -247,10 +259,18 @@ fn main() -> ExitCode {
     };
     let cache_dir = match cli.common.no_cache {
         true => None,
-        false => cache::default_dir(),
+        false => files::cache_dir(),
     };
     let outcome = runtime
-        .block_on(run(&cli, &Endpoints::default(), cache_dir.as_deref()))
+        .block_on(async {
+            let sources = Sources::new(
+                &Endpoints::default(),
+                settings(&cli.common),
+                cache_dir.as_deref(),
+            )
+            .context("cannot set up HTTP requests")?;
+            run(&cli, &sources, files::state_dir().as_deref()).await
+        })
         .and_then(print);
     // A DNS lookup abandoned at its timeout keeps a thread busy until the
     // system resolver gives up. The results are out; do not wait for it.
@@ -266,32 +286,162 @@ fn main() -> ExitCode {
     }
 }
 
+fn settings(common: &Common) -> Settings {
+    Settings {
+        timeout: Duration::from_secs(common.timeout),
+        retries: common.retries,
+    }
+}
+
 /// Prints the results, and then the notes, which would be out of sight above
 /// a long run of cards. Returns whether all is fine.
 fn print(outcome: Outcome) -> Result<bool> {
     let mut stdout = io::stdout().lock();
-    match stdout
+    let is_out = match stdout
         .write_all(outcome.text.as_bytes())
         .and_then(|()| stdout.flush())
     {
-        Ok(()) => {}
+        Ok(()) => true,
         // The reader has gone away (e.g. `| head`), which is its business.
-        Err(error) if error.kind() == io::ErrorKind::BrokenPipe => {}
+        Err(error) if error.kind() == io::ErrorKind::BrokenPipe => false,
         Err(error) => return Err(error).context("cannot write the results"),
-    }
+    };
     for note in &outcome.notes {
         eprintln!("note: {}", text::clean(note));
+    }
+    // Only now, as changes that nobody got to see have to be shown again.
+    if is_out {
+        outcome
+            .unsaved
+            .iter()
+            .try_for_each(Unsaved::save)
+            .context("cannot keep the results to compare with next time")?;
     }
     Ok(outcome.fine)
 }
 
-async fn run(cli: &Cli, endpoints: &Endpoints, cache_dir: Option<&Path>) -> Result<Outcome> {
-    let settings = Settings {
-        timeout: Duration::from_secs(cli.common.timeout),
-        retries: cli.common.retries,
+/// How the reports of one command are shown.
+struct Show<R> {
+    cards: fn(&[R], Style) -> String,
+    table: fn(&[R], bool) -> String,
+    is_fine: fn(&R) -> bool,
+}
+
+impl<R: Serialize> Show<R> {
+    fn all(&self, reports: &[R], format: Format, style: Style) -> String {
+        match format {
+            Format::Card => (self.cards)(reports, style),
+            Format::Table => (self.table)(reports, style.color),
+            Format::Json => output::json(reports),
+        }
+    }
+
+    fn plain(&self, reports: &[R], notes: Vec<String>, format: Format, style: Style) -> Outcome {
+        Outcome {
+            text: self.all(reports, format, style),
+            notes,
+            fine: reports.iter().all(self.is_fine),
+            unsaved: Vec::new(),
+        }
+    }
+
+    /// Shows what changed. What there is nothing to compare with, being new
+    /// or not found out, is shown as it is.
+    fn changes(
+        &self,
+        store: &Store,
+        subjects: Vec<(Subject<R>, diff::Before)>,
+        mut notes: Vec<String>,
+        format: Format,
+        style: Style,
+    ) -> Outcome {
+        let now = files::now();
+        let mut unsaved = Vec::new();
+        let mut compared = Vec::new();
+        let mut first = 0;
+        for (subject, before) in subjects {
+            let (result, keep) = store.compare(subject, before, now);
+            first += usize::from(result.since.is_none() && keep.is_some());
+            unsaved.extend(keep);
+            compared.push(result);
+        }
+        if first > 0 {
+            notes.push(format!(
+                "There was nothing to compare with yet for {}. From the next run with \
+                 --diff on, only changes are shown.",
+                vuln::count(first, "target")
+            ));
+        }
+        let fine = compared.iter().all(|result| match result.is_compared {
+            true => result.is_fine(),
+            false => result.reports.iter().all(self.is_fine),
+        });
+
+        let mut text = String::new();
+        if let Format::Json = format {
+            text = output::json(&compared);
+        } else {
+            let (compared, others): (Vec<_>, Vec<_>) =
+                compared.into_iter().partition(|result| result.is_compared);
+            for result in &others {
+                notes.extend(result.notes.iter().cloned());
+            }
+            if let Format::Table = format {
+                for result in &compared {
+                    let named = |note| format!("{}: {note}", result.target);
+                    notes.extend(result.notes.iter().map(named));
+                }
+            }
+            let others: Vec<R> = others.into_iter().flat_map(|other| other.reports).collect();
+            if !others.is_empty() {
+                text = self.all(&others, format, style);
+            }
+            if !compared.is_empty() {
+                if !text.is_empty() {
+                    text.push('\n');
+                }
+                text.push_str(&match format {
+                    Format::Table => output::change_table(&compared, style.color),
+                    _ => output::change_cards(&compared, now, style),
+                });
+            }
+        }
+        Outcome {
+            text,
+            notes,
+            fine,
+            unsaved,
+        }
+    }
+}
+
+const VULNS: Show<Vuln> = Show {
+    cards: |vulns, style| output::vuln_cards(vulns, style),
+    table: |vulns, color| output::vuln_table(vulns, color),
+    is_fine: |vuln| vuln.exploited == Some(false),
+};
+
+const HOSTS: Show<host::Report> = Show {
+    cards: |reports, style| output::host_cards(reports, style),
+    table: |reports, color| output::host_table(reports, color),
+    is_fine: host::Report::is_fine,
+};
+
+const DOMAINS: Show<domain::Report> = Show {
+    cards: |reports, style| output::domain_cards(reports, style),
+    table: |reports, color| output::domain_table(reports, color),
+    is_fine: domain::Report::is_fine,
+};
+
+async fn run(cli: &Cli, sources: &Sources, state_dir: Option<&Path>) -> Result<Outcome> {
+    let store = |command| -> Result<Option<Store>> {
+        if !cli.common.diff {
+            return Ok(None);
+        }
+        let dir = state_dir.context("--diff has nowhere to keep results: no home directory")?;
+        Ok(Some(Store::new(dir, command)))
     };
-    let sources =
-        Sources::new(endpoints, settings, cache_dir).context("cannot set up HTTP requests")?;
+    let format = cli.common.output;
     let color = io::stdout().is_terminal() && std::env::var_os("NO_COLOR").is_none();
     let style = Style {
         width: terminal_size::terminal_size()
@@ -303,15 +453,16 @@ async fn run(cli: &Cli, endpoints: &Endpoints, cache_dir: Option<&Path>) -> Resu
     let mut outcome = match &cli.command {
         Command::Cve { ids, file } => {
             let (ids, note) = cve_ids(ids, file.as_deref())?;
+            let store = store("cve")?;
             let found = sources.intel.look_up(&ids).await;
-            Outcome {
-                text: match cli.common.output {
-                    Format::Card => output::vuln_cards(&found.vulns, style),
-                    Format::Table => output::vuln_table(&found.vulns, color),
-                    Format::Json => output::json(&found.vulns),
-                },
-                notes: note.into_iter().chain(found.notes).collect(),
-                fine: found.vulns.iter().all(is_harmless),
+            let notes = note.into_iter().chain(found.notes).collect();
+            match store {
+                Some(store) if !found.vulns.is_empty() => {
+                    let subject = diff::vuln_subject(found.vulns);
+                    let before = store.read(&subject.target);
+                    VULNS.changes(&store, vec![(subject, before)], notes, format, style)
+                }
+                _ => VULNS.plain(&found.vulns, notes, format, style),
             }
         }
         Command::Ip {
@@ -320,19 +471,24 @@ async fn run(cli: &Cli, endpoints: &Endpoints, cache_dir: Option<&Path>) -> Resu
             all_addresses,
         } => {
             let options = host::Options {
-                timeout: settings.timeout,
+                timeout: settings(&cli.common).timeout,
                 all_addresses: *all_addresses,
             };
             let requests = requests(targets, file.as_deref())?;
-            let (reports, notes) = host::look_up(&sources, requests, options).await;
-            Outcome {
-                text: match cli.common.output {
-                    Format::Card => output::host_cards(&reports, style),
-                    Format::Table => output::host_table(&reports, color),
-                    Format::Json => output::json(&reports),
-                },
-                notes,
-                fine: reports.iter().all(host::Report::is_fine),
+            let store = store("ip")?;
+            let (reports, notes) = host::look_up(sources, requests, options).await;
+            match store {
+                Some(store) => {
+                    let subjects = diff::host_subjects(reports)
+                        .into_iter()
+                        .map(|subject| {
+                            let before = store.read(&subject.target);
+                            (subject, before)
+                        })
+                        .collect();
+                    HOSTS.changes(&store, subjects, notes, format, style)
+                }
+                None => HOSTS.plain(&reports, notes, format, style),
             }
         }
         Command::Domain {
@@ -341,34 +497,41 @@ async fn run(cli: &Cli, endpoints: &Endpoints, cache_dir: Option<&Path>) -> Resu
             limit,
         } => {
             let limit = usize::try_from(*limit).unwrap_or(usize::MAX);
-            let mut reports = Vec::new();
+            let domains = self::domains(domains, file.as_deref())?;
+            let store = store("domain")?;
+            let mut found = Vec::new();
             let mut notes = Vec::new();
             // One after the other, so that each finds in the cache what the
             // ones before it had in common with it.
-            for domain in self::domains(domains, file.as_deref())? {
+            for domain in domains {
                 let status = StatusLine::show(&format!("looking up {domain} ..."));
-                let (report, more) = domain::look_up(&sources, &domain, limit).await;
+                let before = store.as_ref().map(|store| store.read(&domain));
+                let remembered = before.as_ref().map(diff::Before::names);
+                let remembered = remembered.unwrap_or_default();
+                let (report, more) = domain::look_up(sources, &domain, limit, &remembered).await;
                 drop(status);
-                reports.push(report);
+                found.push((report, before));
                 notes.extend(more);
             }
-            Outcome {
-                text: match cli.common.output {
-                    Format::Card => output::domain_cards(&reports, style),
-                    Format::Table => output::domain_table(&reports, color),
-                    Format::Json => output::json(&reports),
-                },
-                notes,
-                fine: reports.iter().all(domain::Report::is_fine),
+            match store {
+                Some(store) => {
+                    let subjects = found
+                        .into_iter()
+                        .filter_map(|(report, before)| {
+                            Some((diff::domain_subject(report), before?))
+                        })
+                        .collect();
+                    DOMAINS.changes(&store, subjects, notes, format, style)
+                }
+                None => {
+                    let reports: Vec<_> = found.into_iter().map(|(report, _)| report).collect();
+                    DOMAINS.plain(&reports, notes, format, style)
+                }
             }
         }
     };
     outcome.notes.extend(sources.save());
     Ok(outcome)
-}
-
-fn is_harmless(vuln: &Vuln) -> bool {
-    vuln.exploited == Some(false)
 }
 
 /// The CVEs asked for, each once, and a note if a file named none. That is no
@@ -490,7 +653,7 @@ mod tests {
     use clap::error::ErrorKind;
 
     use super::*;
-    use crate::testing::{Server, TempDir, endpoints};
+    use crate::testing::{Server, TempDir, sources};
 
     fn parse(args: &[&str]) -> Result<Cli, ErrorKind> {
         Cli::try_parse_from([&["zrecon"], args].concat()).map_err(|error| error.kind())
@@ -583,7 +746,7 @@ mod tests {
     }
 
     async fn outcome(server: &Server, args: &[&str]) -> Outcome {
-        run(&parse(args).unwrap(), &endpoints(server), None)
+        run(&parse(args).unwrap(), &sources(server, None), None)
             .await
             .unwrap()
     }
@@ -598,6 +761,75 @@ mod tests {
         let run = outcome(&server, &["cve", "CVE-2020-0001", "CVE-2021-44228"]).await;
         assert!(!run.fine);
         assert!(run.text.starts_with("╭─ CVE-2021-44228 "), "{}", run.text);
+    }
+
+    /// Runs with `--diff`, and keeps the results as when they were printed.
+    async fn changes(server: &Server, state: &TempDir, args: &[&str]) -> Outcome {
+        let cli = parse(&[args, &["--diff"]].concat()).unwrap();
+        let sources = sources(server, None);
+        let outcome = run(&cli, &sources, Some(state.path())).await.unwrap();
+        outcome.unsaved.iter().for_each(|kept| kept.save().unwrap());
+        outcome
+    }
+
+    #[tokio::test]
+    async fn only_changes_are_shown_after_the_first_run() {
+        let state = TempDir::new();
+        let server = Server::start().await;
+        server.answer("/internetdb/1.1.1.1", 200, r#"{"ports":[53,80]}"#);
+        server.kev(&["CVE-2021-44228"]);
+        server.epss(&[]);
+
+        let first = changes(&server, &state, &["ip", "1.1.1.1"]).await;
+        assert!(first.fine);
+        assert!(first.text.starts_with("╭─ 1.1.1.1 "), "{}", first.text);
+        assert!(first.notes.last().unwrap().contains("nothing to compare"));
+
+        let same = changes(&server, &state, &["ip", "1.1.1.1"]).await;
+        assert!(same.fine);
+        assert_eq!(same.text, "1 target compared: 1 unchanged\n");
+
+        // A failure is no change, and does not make the next run forget.
+        server.replace("/internetdb/1.1.1.1", 500, "");
+        let failed = changes(&server, &state, &["ip", "1.1.1.1"]).await;
+        assert!(!failed.fine && failed.text.contains("FAILED"));
+
+        let body = r#"{"ports":[53,8443],"vulns":["CVE-2021-44228"]}"#;
+        server.replace("/internetdb/1.1.1.1", 200, body);
+        let run = changes(&server, &state, &["ip", "1.1.1.1", "-o", "table"]).await;
+        assert!(!run.fine);
+        for change in [
+            "new     port  8443",
+            "new     vuln  CVE-2021",
+            "gone    port  80",
+        ] {
+            assert!(run.text.contains(change), "{}", run.text);
+        }
+        assert!(changes(&server, &state, &["ip", "1.1.1.1"]).await.fine);
+    }
+
+    #[tokio::test]
+    async fn json_has_the_same_form_with_and_without_changes() {
+        let state = TempDir::new();
+        let server = Server::start().await;
+        server.kev(&[]);
+        server.kev(&["CVE-2021-44228"]);
+        server.epss(&[]);
+        let args = ["cve", "CVE-2021-44228", "-o", "json"];
+        for (since, changed) in [(false, 0), (true, 1), (true, 0)] {
+            let run = changes(&server, &state, &args).await;
+            let json: serde_json::Value = serde_json::from_str(&run.text).unwrap();
+            assert_eq!(json[0]["since"].is_string(), since, "{}", run.text);
+            assert_eq!(json[0]["changes"].as_array().unwrap().len(), changed);
+            assert_eq!(json[0]["reports"][0]["id"], "CVE-2021-44228");
+        }
+    }
+
+    #[tokio::test]
+    async fn results_need_a_place_to_be_kept() {
+        let server = Server::start().await;
+        let cli = parse(&["ip", "1.1.1.1", "--diff"]).unwrap();
+        assert!(run(&cli, &sources(&server, None), None).await.is_err());
     }
 
     #[tokio::test]
