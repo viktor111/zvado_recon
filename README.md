@@ -1,0 +1,155 @@
+# zrecon
+
+`zrecon` looks up what public sources already know of an IP address or a CVE,
+and ranks the vulnerabilities by what to fix first: the ones that are being
+exploited, then the ones that are likely to be.
+
+```
+$ zrecon ip scanme.nmap.org
+╭─ scanme.nmap.org ────────────────────────────────────────────── 3 EXPLOITED ─╮
+│ Address   45.33.32.156                                                       │
+│ Network   Akamai Connected Cloud (AS63949), 45.33.32.0/19                    │
+│ Ports     22, 80, 123, 9929, 31337                                           │
+│ Software  ntp 3, apache http server 2.4.7, openbsd openssh 6.6.1p1,          │
+│           canonical ubuntu linux                                             │
+│ Tags      self-signed, cloud                                                 │
+│ Fix now   CVE-2021-40438  EPSS 99.9%  CVSS  9.0  KEV 2021-12-01  ransomware  │
+│           CVE-2024-38475  EPSS 99.9%  CVSS  9.1  KEV 2025-05-01              │
+│           CVE-2024-38474  EPSS  4.4%  CVSS  9.8  KEV 2026-12-16              │
+│ Next      CVE-2021-44790  EPSS 96.8%  CVSS  9.8                              │
+│           CVE-2017-9798   EPSS 95.0%  CVSS  7.5                              │
+│           …                                                                  │
+│           + 128 more: 51 high EPSS (--all)                                   │
+╰──────────────────────────────────────────────────────────────────────────────╯
+```
+
+It sends nothing to the address itself. It resolves names through your DNS,
+and asks the sources below about the rest. No keys or accounts are needed.
+
+## Install
+
+From a checkout:
+
+```
+cargo install --path .
+```
+
+The crate is called `zvado_recon`; the command it installs is `zrecon`.
+Building needs a C compiler, because the cryptography library (aws-lc) is
+compiled from source.
+
+## Usage
+
+```
+zrecon ip 45.33.32.156                      # ports, software, network and CVEs
+zrecon ip example.com --all-addresses       # every address of the name
+zrecon ip -f servers.txt -o table           # targets from a file, one row each
+zrecon cve CVE-2021-44228 CVE-2024-3094     # what is known of these CVEs
+trivy image nginx | zrecon cve -f -         # rank what another scanner found
+zrecon cve -f report.txt -o json            # for scripts
+```
+
+- **`zrecon ip`** takes addresses, host names and URLs. In a file, there is one
+  per line, and `#` starts a comment.
+- **`zrecon cve`** takes CVE IDs. In a file, it finds every CVE that is named,
+  whatever else the file holds: a report, a log, JSON.
+
+### Options
+
+| Option | Default | Meaning |
+|---|---|---|
+| `-f, --file <PATH>` | | Read more targets or CVEs from a file; `-` reads stdin |
+| `--all-addresses` | | `ip` only: look up all addresses of a name (at most 16), and not only the first |
+| `-a, --all` | | Show every CVE on the cards, and not only the ten most urgent |
+| `-o, --output <FORMAT>` | `card` | `card`, `table` or `json` |
+| `-t, --timeout <SECONDS>` | 10 | Time allowed for each request |
+| `-r, --retries <N>` | 1 | Extra attempts for a request that fails |
+| `--no-cache` | | Ask the sources anew, and keep nothing of what they say |
+
+## How CVEs are ranked
+
+| Shown as | Status | Meaning |
+|---|---|---|
+| Fix now | `exploited` | In CISA's KEV catalog: it has been used in attacks |
+| Next | `high-epss` | EPSS gives it 10% or more to be used in attacks within 30 days |
+| Later | `known` | Neither |
+| Unknown | `unknown` | No source had anything on it |
+
+Within each, a higher EPSS score comes first, then a higher CVSS score. A CVE
+without an EPSS score comes after those with one. New CVEs have none for a
+while, so a note names them.
+
+## Exit codes
+
+| Code | Meaning |
+|---|---|
+| 0 | No CVE is known to be exploited |
+| 1 | One is, or a target could not be looked up, or no source could say whether a CVE is exploited |
+| 2 | Usage error, or the results could not be written |
+
+This makes `zrecon` usable as a check in cron or CI:
+
+```
+zrecon ip -f servers.txt -o table || notify-someone
+```
+
+A source that fails and only costs a detail, such as the network's name, is a
+note on stderr and does not change the exit code.
+
+## Sources
+
+| Source | Gives | Refreshed | Kept for |
+|---|---|---|---|
+| [Shodan InternetDB](https://internetdb.shodan.io) | Ports, software, host names, CVEs of an address | Weekly | 1 day |
+| [Shodan CVEDB](https://cvedb.shodan.io) | CVSS, description | Daily | 1 day |
+| [EPSS](https://www.first.org/epss/) | How likely a CVE is to be exploited | Daily | 12 hours |
+| [CISA KEV](https://www.cisa.gov/known-exploited-vulnerabilities-catalog) | Which CVEs are exploited | As they are found | 6 hours |
+| [RIPEstat](https://stat.ripe.net) | The network of an address | | 7 days |
+
+KEV is read from [the copy CISA keeps on GitHub](https://github.com/cisagov/kev-data),
+and from cisa.gov when that fails. When KEV or EPSS does not answer, CVEDB is
+used in its place, and a note says so.
+
+**Terms of use.** InternetDB and CVEDB are free for non-commercial use only,
+and commercial use of RIPEstat needs the RIPE NCC's written permission. That
+applies to whoever runs `zrecon`, whatever its own license allows.
+
+**What others learn.** Each source sees what you ask it about: Shodan and RIPE
+the addresses, Shodan and FIRST the CVEs. Private addresses are never sent.
+
+**The cache** is in `~/.cache/zrecon` (`~/Library/Caches/zrecon` on macOS,
+`%LOCALAPPDATA%\zrecon` on Windows), readable by you alone on Linux and macOS.
+It can be deleted at any time.
+
+## Limitations
+
+- **A CVE that is listed may not be there.** InternetDB does not say how it
+  knows of one. Where it goes by a version number, it cannot see that a
+  distribution has patched the package without changing the version.
+- **It is not live.** InternetDB is refreshed about once a week, so a port that
+  was closed today can still be listed.
+- **No data does not mean safe.** InternetDB holds what Shodan's scans came
+  across. An address it knows nothing of may well have open ports.
+- **Behind a CDN**, a name leads to the CDN's address, and what is listed is the
+  CDN's. A note says so for the well-known ones.
+- CVEDB is asked about at most 500 new CVEs per run, the most urgent first.
+- Ranges such as `192.0.2.0/24` are not supported.
+
+## Development
+
+```
+cargo test
+cargo clippy --all-targets
+```
+
+The tests start a local web server in place of the sources and need no network
+access.
+
+## License
+
+Licensed under either of
+
+- Apache License, Version 2.0 ([LICENSE-APACHE](LICENSE-APACHE))
+- MIT license ([LICENSE-MIT](LICENSE-MIT))
+
+at your option.
