@@ -2,17 +2,22 @@
 //!
 //! Commercial use needs the RIPE NCC's written permission.
 
-use std::net::IpAddr;
+use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
 use std::path::Path;
 use std::time::Duration;
 
 use serde::{Deserialize, Serialize};
+use tokio::sync::Semaphore;
 
 use crate::cache::Cache;
 use crate::http::Api;
 
 /// Networks change hands rarely.
 const LIFETIME: Duration = Duration::from_secs(7 * 24 * 3600);
+
+/// Blocks that are asked about at the same time. RIPEstat turns away more
+/// than 8 requests at a time.
+const AT_ONCE: usize = 4;
 
 /// Networks that stand in front of other people's sites, by their number.
 const CDNS: &[(u32, &str)] = &[
@@ -84,6 +89,7 @@ pub struct RipeStat {
     api: Api,
     base: String,
     cache: Cache<Network>,
+    permits: Semaphore,
 }
 
 impl RipeStat {
@@ -92,17 +98,21 @@ impl RipeStat {
             api,
             base: base.to_string(),
             cache: Cache::open(cache_dir, "ripestat", LIFETIME),
+            permits: Semaphore::new(AT_ONCE),
         }
     }
 
     pub async fn network(&self, address: IpAddr) -> Result<Network, String> {
-        let key = address.to_string();
+        let key = block(address);
+        // Waited for before looking in the cache, so that of many addresses
+        // in one block most find there what the first ones asked for.
+        let _permit = self.permits.acquire().await.expect("never closed");
         if let Some(network) = self.cache.get(&key) {
             return Ok(network);
         }
         // RIPE asks programs to say who they are with `sourceapp`.
         let url = format!(
-            "{}/prefix-overview/data.json?sourceapp=zrecon&resource={key}",
+            "{}/prefix-overview/data.json?sourceapp=zrecon&resource={address}",
             self.base
         );
         let reply: Reply = self.api.get(&url).await?.ok_or("RIPEstat was not found")?;
@@ -122,6 +132,21 @@ impl RipeStat {
     }
 }
 
+/// The smallest block that networks announce to each other, which is
+/// therefore all in one network: `45.33.32.0/24` for `45.33.32.156`.
+fn block(address: IpAddr) -> String {
+    match address {
+        IpAddr::V4(v4) => {
+            let [a, b, c, _] = v4.octets();
+            format!("{}/24", Ipv4Addr::new(a, b, c, 0))
+        }
+        IpAddr::V6(v6) => {
+            let [a, b, c, ..] = v6.segments();
+            format!("{}/48", Ipv6Addr::new(a, b, c, 0, 0, 0, 0, 0))
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -130,6 +155,17 @@ mod tests {
         Holder {
             asn,
             name: name.into(),
+        }
+    }
+
+    #[test]
+    fn neighbours_are_in_one_block() {
+        for (address, expected) in [
+            ("45.33.32.156", "45.33.32.0/24"),
+            ("45.33.32.1", "45.33.32.0/24"),
+            ("2600:3c01::f03c:91ff:fe18:bb2f", "2600:3c01::/48"),
+        ] {
+            assert_eq!(block(address.parse().unwrap()), expected);
         }
     }
 

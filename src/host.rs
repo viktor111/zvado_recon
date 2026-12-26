@@ -30,7 +30,7 @@ const UNPROVEN: &str = "InternetDB does not say how it knows of a CVE. One that 
     version number may be fixed already, as distributions patch packages without changing it.";
 
 /// What a report comes to. The order is from most to least urgent.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Serialize)]
 #[serde(rename_all = "kebab-case")]
 pub enum Status {
     /// The lookup could not be completed.
@@ -76,6 +76,9 @@ pub struct Report {
     pub address: Option<IpAddr>,
     /// Further addresses of the target that were not looked up here.
     pub other_addresses: Vec<IpAddr>,
+    /// The names of the domain looked up that lead here, if one was.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub names: Vec<String>,
     pub status: Status,
     pub network: Option<Network>,
     pub hostnames: Vec<String>,
@@ -98,6 +101,7 @@ impl Report {
             target: target.to_string(),
             address: None,
             other_addresses: Vec::new(),
+            names: Vec::new(),
             status: Status::Error,
             network: None,
             hostnames: Vec::new(),
@@ -137,10 +141,14 @@ pub struct Options {
 }
 
 /// An address to report on, or why there is none.
-struct Slot {
-    target: String,
-    address: Result<IpAddr, String>,
-    others: Vec<IpAddr>,
+pub struct Slot {
+    /// What the report is called.
+    pub target: String,
+    pub address: Result<IpAddr, String>,
+    /// Further addresses of the target, for the report to mention.
+    pub others: Vec<IpAddr>,
+    /// Names that lead to the address, for the report to list.
+    pub names: Vec<String>,
 }
 
 /// Looks up everything in `requests`. Returns the reports in the order asked
@@ -158,7 +166,12 @@ pub async fn look_up(
         .into_iter()
         .flatten()
         .collect();
+    report_on(sources, slots).await
+}
 
+/// Reports on every one of `slots`, in their order. Returns notes on sources
+/// that did not answer as well.
+pub async fn report_on(sources: &Sources, slots: Vec<Slot>) -> (Vec<Report>, Vec<String>) {
     // Several targets can share an address, which is then asked about once.
     let addresses: BTreeSet<IpAddr> = slots
         .iter()
@@ -214,6 +227,7 @@ pub async fn look_up(
                 report.address = Some(address);
                 report.network = network.as_ref().ok().cloned();
                 report.other_addresses = slot.others;
+                report.names = slot.names;
                 report.notes.splice(0..0, address_notes(&report));
                 report
             }
@@ -229,6 +243,7 @@ async fn slots(request: Request, options: Options) -> Vec<Slot> {
             target,
             address: Err(error),
             others: Vec::new(),
+            names: Vec::new(),
         }]
     };
     let target = match request.target {
@@ -251,6 +266,7 @@ async fn slots(request: Request, options: Options) -> Vec<Slot> {
             target: target.to_string(),
             address: Ok(address),
             others: others.clone(),
+            names: Vec::new(),
         })
         .collect()
 }

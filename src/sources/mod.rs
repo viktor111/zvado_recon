@@ -1,5 +1,6 @@
 //! The public sources that are asked, one module for each.
 
+pub mod certlogs;
 pub mod cvedb;
 pub mod epss;
 pub mod internetdb;
@@ -19,6 +20,8 @@ pub struct Endpoints {
     /// Copies of the KEV catalog, in the order they are tried.
     pub kev: Vec<String>,
     pub ripestat: String,
+    pub crtsh: String,
+    pub certspotter: String,
 }
 
 impl Default for Endpoints {
@@ -34,6 +37,8 @@ impl Default for Endpoints {
                 "https://www.cisa.gov/sites/default/files/feeds/known_exploited_vulnerabilities.json".into(),
             ],
             ripestat: "https://stat.ripe.net/data".into(),
+            crtsh: "https://crt.sh".into(),
+            certspotter: "https://api.certspotter.com".into(),
         }
     }
 }

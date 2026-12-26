@@ -1,7 +1,7 @@
 # zrecon
 
-`zrecon` looks up what public sources already know of an IP address or a CVE,
-and ranks the vulnerabilities by what to fix first: the ones that are being
+`zrecon` looks up what public sources already know of an IP address, a domain
+or a CVE, and ranks the vulnerabilities by what to fix first: the ones that are being
 exploited, then the ones that are likely to be.
 
 ```
@@ -44,6 +44,8 @@ compiled from source.
 zrecon ip 45.33.32.156                      # ports, software, network and CVEs
 zrecon ip example.com --all-addresses       # every address of the name
 zrecon ip -f servers.txt -o table           # targets from a file, one row each
+zrecon domain example.com                   # its subdomains, and where they lead
+zrecon domain example.com -o table          # one row per subdomain
 zrecon cve CVE-2021-44228 CVE-2024-3094     # what is known of these CVEs
 trivy image nginx | zrecon cve -f -         # rank what another scanner found
 zrecon cve -f report.txt -o json            # for scripts
@@ -51,6 +53,7 @@ zrecon cve -f report.txt -o json            # for scripts
 
 - **`zrecon ip`** takes addresses, host names and URLs. In a file, there is one
   per line, and `#` starts a comment.
+- **`zrecon domain`** takes domains (see [Domains](#domains)).
 - **`zrecon cve`** takes CVE IDs. In a file, it finds every CVE that is named,
   whatever else the file holds: a report, a log, JSON.
 
@@ -60,11 +63,51 @@ zrecon cve -f report.txt -o json            # for scripts
 |---|---|---|
 | `-f, --file <PATH>` | | Read more targets or CVEs from a file; `-` reads stdin |
 | `--all-addresses` | | `ip` only: look up all addresses of a name (at most 16), and not only the first |
-| `-a, --all` | | Show every CVE on the cards, and not only the ten most urgent |
+| `--limit <N>` | 500 | `domain` only: most names to check for each domain, those with the newest certificates first |
+| `-a, --all` | | Show everything on the cards, and not only the most urgent |
 | `-o, --output <FORMAT>` | `card` | `card`, `table` or `json` |
-| `-t, --timeout <SECONDS>` | 10 | Time allowed for each request |
+| `-t, --timeout <SECONDS>` | 10 | Time allowed for each request; crt.sh, which is slow, always has at least 45 |
 | `-r, --retries <N>` | 1 | Extra attempts for a request that fails |
 | `--no-cache` | | Ask the sources anew, and keep nothing of what they say |
+
+## Domains
+
+Every certificate that a public authority issues is written to public logs,
+along with the names it is for. `zrecon domain` reads the names under a domain
+from there, asks the DNS where each leads, and looks up the addresses:
+
+```
+$ zrecon domain example.com
+╭─ example.com ──────────────────────────────────────────────────── EXPLOITED ─╮
+│ Names     41 names from certificate logs (crt.sh)                            │
+│           12 online, 1 private, 1 dangling, 27 gone                          │
+│ Look at   staging-old.example.com                                            │
+│ Dangling  shop.example.com → shops.host.example, which is gone               │
+│ Private   intranet.example.com → 10.0.0.5                                    │
+│ Addresses 192.0.2.7   1 exploited  staging-old.example.com                   │
+│           192.0.2.10  no cves      example.com +10                           │
+╰──────────────────────────────────────────────────────────────────────────────╯
+```
+
+A card for each address with exploited CVEs or a high EPSS score follows.
+
+| State | Meaning |
+|---|---|
+| `online` | It leads to an address on the internet |
+| `private` | It leads to private addresses only, which it gives away |
+| `dangling` | It is an alias for a name that is gone. If someone else can get that name, they can take over this one |
+| `gone` | It has no address any more |
+| `unsure` | The DNS gave no answer about it |
+| `skipped` | It was left out for being past `--limit` |
+
+**Look at** lists the online names with a telling word in them, such as
+`staging`, `old`, `admin` or `jenkins`.
+
+- The logs only have names that got a certificate of their own. A host that is
+  covered by a wildcard, or has no certificate, does not show up.
+- crt.sh is often overloaded. When it fails, Cert Spotter is asked, which knows
+  only names with a certificate that is still valid, and answers about 10 such
+  requests per hour without an account. A note says when this happened.
 
 ## How CVEs are ranked
 
@@ -105,17 +148,21 @@ note on stderr and does not change the exit code.
 | [EPSS](https://www.first.org/epss/) | How likely a CVE is to be exploited | Daily | 12 hours |
 | [CISA KEV](https://www.cisa.gov/known-exploited-vulnerabilities-catalog) | Which CVEs are exploited | As they are found | 6 hours |
 | [RIPEstat](https://stat.ripe.net) | The network of an address | | 7 days |
+| [crt.sh](https://crt.sh), else [Cert Spotter](https://sslmate.com/ct_search_api/) | The names under a domain | Continuously | 1 day |
 
 KEV is read from [the copy CISA keeps on GitHub](https://github.com/cisagov/kev-data),
 and from cisa.gov when that fails. When KEV or EPSS does not answer, CVEDB is
 used in its place, and a note says so.
 
 **Terms of use.** InternetDB and CVEDB are free for non-commercial use only,
-and commercial use of RIPEstat needs the RIPE NCC's written permission. That
-applies to whoever runs `zrecon`, whatever its own license allows.
+commercial use of RIPEstat needs the RIPE NCC's written permission, and Cert
+Spotter without an account is for personal use and evaluation. That applies to
+whoever runs `zrecon`, whatever its own license allows.
 
 **What others learn.** Each source sees what you ask it about: Shodan and RIPE
-the addresses, Shodan and FIRST the CVEs. Private addresses are never sent.
+the addresses, Shodan and FIRST the CVEs, crt.sh or Cert Spotter the domains.
+The name servers of a domain see the names that are resolved. Private addresses
+are never sent.
 
 **The cache** is in `~/.cache/zrecon` (`~/Library/Caches/zrecon` on macOS,
 `%LOCALAPPDATA%\zrecon` on Windows), readable by you alone on Linux and macOS.

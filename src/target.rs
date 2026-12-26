@@ -155,7 +155,7 @@ fn check_port(port: &str) -> Result<(), String> {
 /// Whether `address` is one that any host on the internet may be at, as
 /// opposed to this machine, its local network, or a range set aside for
 /// other uses.
-fn is_public(address: IpAddr) -> bool {
+pub fn is_public(address: IpAddr) -> bool {
     match address {
         IpAddr::V4(v4) => is_public_v4(v4),
         // Hosts on the internet have their addresses from 2000::/3. In it,

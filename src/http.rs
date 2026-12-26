@@ -5,7 +5,7 @@ use std::error::Error;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::Duration;
 
-use reqwest::header::RETRY_AFTER;
+use reqwest::header::{LINK, RETRY_AFTER};
 use reqwest::{Client, Response, StatusCode, redirect};
 use serde::Deserialize;
 use serde::de::DeserializeOwned;
@@ -23,6 +23,10 @@ const GIVE_UP_AFTER: usize = 3;
 /// Longest that is waited when a source says when to come back.
 const MAX_WAIT: Duration = Duration::from_secs(5);
 
+/// Time allowed for a request from which one that ran out of it is not made
+/// again. Waiting as long a second time is not worth it.
+const LONG: Duration = Duration::from_secs(30);
+
 /// How long to wait before the first retry. Each further one waits longer
 /// by as much.
 const PAUSE: Duration = Duration::from_millis(500);
@@ -36,10 +40,9 @@ pub struct Settings {
 }
 
 /// The client that all sources are asked with.
-pub fn client(settings: Settings) -> reqwest::Result<Client> {
+pub fn client() -> reqwest::Result<Client> {
     Client::builder()
         .user_agent(concat!("zrecon/", env!("CARGO_PKG_VERSION")))
-        .timeout(settings.timeout)
         .redirect(redirect::Policy::limited(3))
         .build()
 }
@@ -52,6 +55,14 @@ pub struct Api {
     settings: Settings,
     permits: Semaphore,
     failures: AtomicUsize,
+}
+
+/// An answer that may be one of several.
+#[derive(Debug, PartialEq)]
+pub struct Page<T> {
+    pub content: T,
+    /// Whether the source says that there is more after this.
+    pub more: bool,
 }
 
 /// Why an attempt failed.
@@ -84,6 +95,11 @@ impl Api {
     /// The JSON at `url`, or `None` when the source says that it has nothing
     /// there. The error is a sentence about the source.
     pub async fn get<T: DeserializeOwned>(&self, url: &str) -> Result<Option<T>, String> {
+        Ok(self.page(url).await?.map(|page| page.content))
+    }
+
+    /// Like [`Api::get`], for a source that gives its answer in pages.
+    pub async fn page<T: DeserializeOwned>(&self, url: &str) -> Result<Option<Page<T>>, String> {
         let _permit = self.permits.acquire().await.expect("never closed");
         if self.failures.load(Ordering::Relaxed) >= GIVE_UP_AFTER {
             return Err(format!(
@@ -101,7 +117,7 @@ impl Api {
         outcome.map_err(|reason| format!("{} {reason}", self.name))
     }
 
-    async fn try_often<T: DeserializeOwned>(&self, url: &str) -> Result<Option<T>, String> {
+    async fn try_often<T: DeserializeOwned>(&self, url: &str) -> Result<Option<Page<T>>, String> {
         let mut attempt = 0;
         loop {
             let (reason, wait) = match self.attempt(url).await {
@@ -118,10 +134,11 @@ impl Api {
         }
     }
 
-    async fn attempt<T: DeserializeOwned>(&self, url: &str) -> Result<Option<T>, Failure> {
+    async fn attempt<T: DeserializeOwned>(&self, url: &str) -> Result<Option<Page<T>>, Failure> {
         let mut response = self
             .client
             .get(url)
+            .timeout(self.settings.timeout)
             .send()
             .await
             .map_err(|error| self.broken(&error))?;
@@ -134,6 +151,7 @@ impl Api {
             return Err(Failure::Final(answered()));
         }
 
+        let more = has_more(&response);
         let mut body = Vec::new();
         while let Some(chunk) = response
             .chunk()
@@ -155,7 +173,7 @@ impl Api {
             };
         }
         match serde_json::from_slice(&body) {
-            Ok(answer) => Ok(Some(answer)),
+            Ok(content) => Ok(Some(Page { content, more })),
             Err(error) => Err(Failure::Final(format!(
                 "answered with something that could not be read ({error})"
             ))),
@@ -165,7 +183,11 @@ impl Api {
     fn broken(&self, error: &reqwest::Error) -> Failure {
         let reason = if error.is_timeout() {
             let seconds = self.settings.timeout.as_secs();
-            format!("did not answer within {seconds} s")
+            let reason = format!("did not answer within {seconds} s");
+            if self.settings.timeout >= LONG {
+                return Failure::Final(reason);
+            }
+            reason
         } else {
             // The outer errors only say that a request failed, and to where.
             let mut cause: &dyn Error = error;
@@ -185,6 +207,18 @@ fn retry_after(response: &Response) -> Option<Duration> {
     value.trim().parse().ok().map(Duration::from_secs)
 }
 
+/// Whether the answer comes with a link to the next page. SSLMate gives one
+/// after the last page too, for coming back to later, and says that there is
+/// nothing there yet.
+fn has_more(response: &Response) -> bool {
+    response
+        .headers()
+        .get_all(LINK)
+        .iter()
+        .filter_map(|link| link.to_str().ok())
+        .any(|link| link.contains("rel=\"next\"") && !link.contains("results=\"false\""))
+}
+
 #[cfg(test)]
 mod tests {
     use std::time::Instant;
@@ -195,7 +229,7 @@ mod tests {
     use crate::testing::{Server, settings};
 
     fn api(settings: Settings) -> Api {
-        Api::new("Test", client(settings).unwrap(), settings, 4)
+        Api::new("Test", client().unwrap(), settings, 4)
     }
 
     async fn get(server: &Server, path: &str) -> Result<Option<Value>, String> {
@@ -208,6 +242,19 @@ mod tests {
         server.answer("/a", 200, r#"{"x":1}"#);
         let answer = get(&server, "/a").await.unwrap().unwrap();
         assert_eq!(answer["x"], 1);
+    }
+
+    #[tokio::test]
+    async fn a_page_says_whether_there_is_more() {
+        let server = Server::start().await;
+        let next = "link: <https://x.test/?after=1>; rel=\"next\"";
+        server.answer_with("/a", 200, &format!("{next}\r\n"), "1");
+        server.answer_with("/b", 200, &format!("{next}; results=\"false\"\r\n"), "1");
+        server.answer("/c", 200, "1");
+        for (path, more) in [("/a", true), ("/b", false), ("/c", false)] {
+            let page = api(settings()).page::<Value>(&server.url(path)).await;
+            assert_eq!(page.unwrap().unwrap().more, more, "{path}");
+        }
     }
 
     #[tokio::test]

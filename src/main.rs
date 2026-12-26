@@ -1,8 +1,10 @@
-//! Looks up what public sources know of IP addresses and CVEs, and ranks the
-//! vulnerabilities by what to deal with first.
+//! Looks up what public sources know of IP addresses, domains and CVEs, and
+//! ranks the vulnerabilities by what to deal with first.
 
 mod cache;
 mod cve;
+mod dns;
+mod domain;
 mod host;
 mod http;
 mod output;
@@ -23,10 +25,12 @@ use anyhow::{Context, Result, bail};
 use clap::{Args, Parser, Subcommand, ValueEnum};
 
 use crate::cve::CveId;
+use crate::dns::Dns;
 use crate::host::Request;
 use crate::http::{Api, Settings};
 use crate::output::Style;
 use crate::sources::Endpoints;
+use crate::sources::certlogs::CertLogs;
 use crate::sources::cvedb::CveDb;
 use crate::sources::epss::Epss;
 use crate::sources::internetdb::InternetDb;
@@ -41,11 +45,16 @@ const DEFAULT_WIDTH: usize = 80;
 /// Longest piece of a rejected target quoted in an error message.
 const MAX_QUOTED_TARGET: usize = 80;
 
-/// Look up what public sources know of an IP address or a CVE, and rank the
-/// vulnerabilities by what to fix first.
+/// Longest that crt.sh is waited for at least. It is slow, and asked once
+/// for each domain.
+const CRTSH_TIMEOUT: Duration = Duration::from_secs(45);
+
+/// Look up what public sources know of an IP address, a domain or a CVE, and
+/// rank the vulnerabilities by what to fix first.
 ///
 /// Nothing is sent to the addresses themselves. The sources are asked about
-/// them: Shodan InternetDB and CVEDB, EPSS, the CISA KEV catalog and RIPEstat.
+/// them: Shodan InternetDB and CVEDB, EPSS, the CISA KEV catalog, RIPEstat and
+/// the certificate logs.
 ///
 /// Exits with 0 when no CVE is known to be exploited, 1 when one is or when
 /// that could not be found out, and 2 on a usage error.
@@ -85,11 +94,25 @@ enum Command {
         #[arg(long)]
         all_addresses: bool,
     },
+    /// Find the names under a domain in certificate logs, and look up where they lead
+    Domain {
+        /// Domains to look up, such as example.com
+        #[arg(value_name = "DOMAIN", required_unless_present = "file")]
+        domains: Vec<String>,
+
+        /// Read more domains from a file, one per line ('-' for stdin; '#' starts a comment)
+        #[arg(short, long, value_name = "PATH")]
+        file: Option<PathBuf>,
+
+        /// Most names to check for each domain, those with the newest certificates first
+        #[arg(long, default_value_t = 500, value_name = "N", value_parser = clap::value_parser!(u32).range(1..=10_000))]
+        limit: u32,
+    },
 }
 
 #[derive(Args)]
 struct Common {
-    /// Show every CVE on the cards, and not only the ten most urgent
+    /// Show everything on the cards, and not only the most urgent
     #[arg(short, long, global = true)]
     all: bool,
 
@@ -97,7 +120,7 @@ struct Common {
     #[arg(short, long, global = true, value_enum, default_value_t = Format::Card)]
     output: Format,
 
-    /// Seconds allowed for each request
+    /// Seconds allowed for each request (at least 45 for crt.sh, which is slow)
     #[arg(short, long, global = true, default_value_t = 10, value_name = "SECONDS", value_parser = clap::value_parser!(u64).range(1..=3600))]
     timeout: u64,
 
@@ -122,6 +145,8 @@ enum Format {
 
 /// Everything that can be asked.
 struct Sources {
+    dns: Dns,
+    certlogs: CertLogs,
     internetdb: InternetDb,
     ripestat: RipeStat,
     intel: Intel,
@@ -133,11 +158,21 @@ impl Sources {
         settings: Settings,
         cache_dir: Option<&Path>,
     ) -> reqwest::Result<Sources> {
-        let client = http::client(settings)?;
+        let client = http::client()?;
         let api = |name, at_once| Api::new(name, client.clone(), settings, at_once);
+        let patient = Settings {
+            timeout: settings.timeout.max(CRTSH_TIMEOUT),
+            ..settings
+        };
+        let crtsh = Api::new("crt.sh", client.clone(), patient, 1);
         Ok(Sources {
+            dns: Dns::system(),
+            certlogs: CertLogs::new(
+                (crtsh, &endpoints.crtsh),
+                (api("Cert Spotter", 1), &endpoints.certspotter),
+                cache_dir,
+            ),
             internetdb: InternetDb::new(api("InternetDB", 8), &endpoints.internetdb, cache_dir),
-            // RIPEstat turns away more than 8 requests at a time.
             ripestat: RipeStat::new(api("RIPEstat", 4), &endpoints.ripestat, cache_dir),
             intel: Intel {
                 kev: Kev::new(api("KEV", 1), &endpoints.kev, cache_dir),
@@ -150,6 +185,7 @@ impl Sources {
     /// Writes what was learnt to the cache. Returns a note if that failed.
     fn save(&self) -> Option<String> {
         let saved = [
+            self.certlogs.save(),
             self.internetdb.save(),
             self.ripestat.save(),
             self.intel.kev.save(),
@@ -160,6 +196,30 @@ impl Sources {
         Some(format!(
             "The cache could not be written to {error} (--no-cache does without)"
         ))
+    }
+}
+
+/// A line that says what is being waited for, for as long as this is kept.
+/// Shown only to someone who sits at a terminal.
+struct StatusLine {
+    shown: bool,
+}
+
+impl StatusLine {
+    fn show(text: &str) -> StatusLine {
+        let shown = io::stderr().is_terminal();
+        if shown {
+            eprint!("{}", text::clean(text));
+        }
+        StatusLine { shown }
+    }
+}
+
+impl Drop for StatusLine {
+    fn drop(&mut self) {
+        if self.shown {
+            eprint!("\r\x1b[K");
+        }
     }
 }
 
@@ -275,6 +335,33 @@ async fn run(cli: &Cli, endpoints: &Endpoints, cache_dir: Option<&Path>) -> Resu
                 fine: reports.iter().all(host::Report::is_fine),
             }
         }
+        Command::Domain {
+            domains,
+            file,
+            limit,
+        } => {
+            let limit = usize::try_from(*limit).unwrap_or(usize::MAX);
+            let mut reports = Vec::new();
+            let mut notes = Vec::new();
+            // One after the other, so that each finds in the cache what the
+            // ones before it had in common with it.
+            for domain in self::domains(domains, file.as_deref())? {
+                let status = StatusLine::show(&format!("looking up {domain} ..."));
+                let (report, more) = domain::look_up(&sources, &domain, limit).await;
+                drop(status);
+                reports.push(report);
+                notes.extend(more);
+            }
+            Outcome {
+                text: match cli.common.output {
+                    Format::Card => output::domain_cards(&reports, style),
+                    Format::Table => output::domain_table(&reports, color),
+                    Format::Json => output::json(&reports),
+                },
+                notes,
+                fine: reports.iter().all(domain::Report::is_fine),
+            }
+        }
     };
     outcome.notes.extend(sources.save());
     Ok(outcome)
@@ -319,19 +406,46 @@ fn requests(given: &[String], file: Option<&Path>) -> Result<Vec<Request>> {
         requests.push(request);
     }
     if let Some(path) = file {
-        let content = read_text(path)?;
-        requests.extend(
-            content
-                .lines()
-                .map(|line| line.split('#').next().unwrap_or_default().trim())
-                .filter(|line| !line.is_empty())
-                .map(request),
-        );
+        requests.extend(lines(path)?.iter().map(|line| request(line)));
         if requests.is_empty() {
             bail!("no targets in {}", name_of(path));
         }
     }
     Ok(requests)
+}
+
+/// The domains to look up, each once. There are never many, so a bad one is
+/// a usage error wherever it is given.
+fn domains(given: &[String], file: Option<&Path>) -> Result<Vec<String>> {
+    let mut inputs = given.to_vec();
+    if let Some(path) = file {
+        inputs.extend(lines(path)?);
+        if inputs.is_empty() {
+            bail!("no domains in {}", name_of(path));
+        }
+    }
+    let mut domains = Vec::new();
+    for input in inputs {
+        let domain = domain::parse(&input).map_err(|reason| {
+            let quoted = text::truncate(&input, MAX_QUOTED_TARGET);
+            anyhow::anyhow!("invalid domain {quoted:?}: {reason}")
+        })?;
+        if !domains.contains(&domain) {
+            domains.push(domain);
+        }
+    }
+    Ok(domains)
+}
+
+/// The lines of a file that say something. `#` starts a comment.
+fn lines(path: &Path) -> Result<Vec<String>> {
+    let lines = read_text(path)?
+        .lines()
+        .map(|line| line.split('#').next().unwrap_or_default().trim())
+        .filter(|line| !line.is_empty())
+        .map(str::to_string)
+        .collect();
+    Ok(lines)
 }
 
 /// The text in a file, or on stdin for `-`.
@@ -376,7 +490,7 @@ mod tests {
     use clap::error::ErrorKind;
 
     use super::*;
-    use crate::testing::{Server, TempDir};
+    use crate::testing::{Server, TempDir, endpoints};
 
     fn parse(args: &[&str]) -> Result<Cli, ErrorKind> {
         Cli::try_parse_from([&["zrecon"], args].concat()).map_err(|error| error.kind())
@@ -461,15 +575,17 @@ mod tests {
         assert!(cve_ids(&[], Some(&dir.path().join("missing"))).is_err());
     }
 
+    #[test]
+    fn domains_are_taken_once_and_have_to_be_some() {
+        let given = ["Site.test".to_string(), "https://site.test/".to_string()];
+        assert_eq!(domains(&given, None).unwrap(), ["site.test"]);
+        assert!(domains(&["co.uk".into()], None).is_err());
+    }
+
     async fn outcome(server: &Server, args: &[&str]) -> Outcome {
-        let endpoints = Endpoints {
-            internetdb: server.url("/internetdb"),
-            cvedb: server.url("/cvedb"),
-            epss: server.url("/epss"),
-            kev: vec![server.url("/kev")],
-            ripestat: server.url("/ripestat"),
-        };
-        run(&parse(args).unwrap(), &endpoints, None).await.unwrap()
+        run(&parse(args).unwrap(), &endpoints(server), None)
+            .await
+            .unwrap()
     }
 
     #[tokio::test]

@@ -2,15 +2,20 @@
 //! in, for tests.
 
 use std::collections::{HashMap, VecDeque};
+use std::net::{IpAddr, SocketAddr};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
+use hickory_resolver::proto::op::{Message, ResponseCode};
+use hickory_resolver::proto::rr::rdata::{A, AAAA, CNAME};
+use hickory_resolver::proto::rr::{Name, RData, Record};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
-use tokio::net::{TcpListener, TcpStream};
+use tokio::net::{TcpListener, TcpStream, UdpSocket};
 
 use crate::Sources;
+use crate::dns::Dns;
 use crate::http::Settings;
 use crate::sources::Endpoints;
 
@@ -22,16 +27,76 @@ pub fn settings() -> Settings {
     }
 }
 
-/// All sources, asked at `server`.
-pub fn sources(server: &Server, cache_dir: Option<&Path>) -> Sources {
-    let endpoints = Endpoints {
+/// Where the sources are when `server` stands in for them.
+pub fn endpoints(server: &Server) -> Endpoints {
+    Endpoints {
         internetdb: server.url("/internetdb"),
         cvedb: server.url("/cvedb"),
         epss: server.url("/epss"),
         kev: vec![server.url("/kev"), server.url("/kev-copy")],
         ripestat: server.url("/ripestat"),
-    };
-    Sources::new(&endpoints, settings(), cache_dir).unwrap()
+        crtsh: server.url("/crtsh"),
+        certspotter: server.url("/certspotter"),
+    }
+}
+
+/// All sources, asked at `server`.
+pub fn sources(server: &Server, cache_dir: Option<&Path>) -> Sources {
+    Sources::new(&endpoints(server), settings(), cache_dir).unwrap()
+}
+
+/// The same, with the DNS asked at `name_server`.
+pub fn sources_with_dns(server: &Server, name_server: SocketAddr) -> Sources {
+    Sources {
+        dns: Dns::at(name_server),
+        ..sources(server, None)
+    }
+}
+
+/// Answers DNS questions on a local port until the test ends, from
+/// `records`: each a name, the type of a record there (`A`, `AAAA` or
+/// `CNAME`) and what the record says. A name that is not among them does not
+/// exist. One with a record of the made-up type `FAILS` gets an error.
+pub async fn name_server(records: &[(&str, &str, &str)]) -> SocketAddr {
+    let records: Vec<(String, String, String)> = records
+        .iter()
+        .map(|(name, kind, value)| (name.to_string(), kind.to_string(), value.to_string()))
+        .collect();
+    let socket = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+    let address = socket.local_addr().unwrap();
+    tokio::spawn(async move {
+        let mut buffer = [0u8; 2048];
+        while let Ok((length, from)) = socket.recv_from(&mut buffer).await {
+            let Ok(query) = Message::from_vec(&buffer[..length]) else {
+                continue;
+            };
+            let mut answer = Message::response(query.metadata.id, query.metadata.op_code);
+            answer.metadata.recursion_desired = query.metadata.recursion_desired;
+            answer.metadata.recursion_available = true;
+            for question in &query.queries {
+                let name = question.name().to_ascii();
+                let name = name.trim_end_matches('.').to_lowercase();
+                let kind = question.query_type().to_string();
+                answer.add_query(question.clone());
+                let known: Vec<_> = records.iter().filter(|record| record.0 == name).collect();
+                if known.is_empty() {
+                    answer.metadata.response_code = ResponseCode::NXDomain;
+                } else if known.iter().any(|record| record.1 == "FAILS") {
+                    answer.metadata.response_code = ResponseCode::ServFail;
+                }
+                for (_, _, value) in known.iter().filter(|record| record.1 == kind) {
+                    let data = match value.parse::<IpAddr>() {
+                        Ok(IpAddr::V4(address)) => RData::A(A(address)),
+                        Ok(IpAddr::V6(address)) => RData::AAAA(AAAA(address)),
+                        Err(_) => RData::CNAME(CNAME(Name::from_ascii(value).unwrap())),
+                    };
+                    answer.add_answer(Record::from_rdata(question.name().clone(), 60, data));
+                }
+            }
+            let _ = socket.send_to(&answer.to_vec().unwrap(), from).await;
+        }
+    });
+    address
 }
 
 #[derive(Clone)]
