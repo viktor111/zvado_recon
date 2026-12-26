@@ -2,6 +2,7 @@
 //! ranks the vulnerabilities by what to deal with first.
 
 mod cache;
+mod components;
 mod cve;
 mod diff;
 mod dns;
@@ -11,10 +12,12 @@ mod host;
 mod http;
 mod output;
 mod sources;
+mod stack;
 mod target;
 #[cfg(test)]
 mod testing;
 mod text;
+mod version;
 mod vuln;
 
 use std::collections::HashSet;
@@ -39,6 +42,7 @@ use crate::sources::cvedb::CveDb;
 use crate::sources::epss::Epss;
 use crate::sources::internetdb::InternetDb;
 use crate::sources::kev::Kev;
+use crate::sources::osv::Osv;
 use crate::sources::ripestat::RipeStat;
 use crate::target::Target;
 use crate::vuln::{Intel, Vuln};
@@ -57,8 +61,8 @@ const CRTSH_TIMEOUT: Duration = Duration::from_secs(45);
 /// rank the vulnerabilities by what to fix first.
 ///
 /// Nothing is sent to the addresses themselves. The sources are asked about
-/// them: Shodan InternetDB and CVEDB, EPSS, the CISA KEV catalog, RIPEstat and
-/// the certificate logs.
+/// them: Shodan InternetDB and CVEDB, EPSS, the CISA KEV catalog, RIPEstat,
+/// OSV.dev and the certificate logs.
 ///
 /// Exits with 0 when no CVE is known to be exploited, 1 when one is or when
 /// that could not be found out, and 2 on a usage error. With --diff, what was
@@ -113,6 +117,12 @@ enum Command {
         #[arg(long, default_value_t = 500, value_name = "N", value_parser = clap::value_parser!(u32).range(1..=10_000))]
         limit: u32,
     },
+    /// Look up the software that zss found a site to be built with
+    Stack {
+        /// File with the JSON that `zss SITE -o json` writes ('-' for stdin)
+        #[arg(value_name = "PATH")]
+        file: PathBuf,
+    },
 }
 
 #[derive(Args)]
@@ -158,6 +168,7 @@ struct Sources {
     certlogs: CertLogs,
     internetdb: InternetDb,
     ripestat: RipeStat,
+    osv: Osv,
     intel: Intel,
 }
 
@@ -183,10 +194,16 @@ impl Sources {
             ),
             internetdb: InternetDb::new(api("InternetDB", 8), &endpoints.internetdb, cache_dir),
             ripestat: RipeStat::new(api("RIPEstat", 4), &endpoints.ripestat, cache_dir),
+            osv: Osv::new(api("OSV", 8), &endpoints.osv, cache_dir),
             intel: Intel {
                 kev: Kev::new(api("KEV", 1), &endpoints.kev, cache_dir),
                 epss: Epss::new(api("EPSS", 2), &endpoints.epss, cache_dir),
-                cvedb: CveDb::new(api("CVEDB", 8), &endpoints.cvedb, cache_dir),
+                cvedb: CveDb::new(
+                    api("CVEDB", 8).impatient(),
+                    api("CVEDB", 4).impatient(),
+                    &endpoints.cvedb,
+                    cache_dir,
+                ),
             },
         })
     }
@@ -197,6 +214,7 @@ impl Sources {
             self.certlogs.save(),
             self.internetdb.save(),
             self.ripestat.save(),
+            self.osv.save(),
             self.intel.kev.save(),
             self.intel.epss.save(),
             self.intel.cvedb.save(),
@@ -433,6 +451,12 @@ const DOMAINS: Show<domain::Report> = Show {
     is_fine: domain::Report::is_fine,
 };
 
+const COMPONENTS: Show<components::Report> = Show {
+    cards: |reports, style| output::component_cards(reports, style),
+    table: |reports, color| output::component_table(reports, color),
+    is_fine: components::Report::is_fine,
+};
+
 async fn run(cli: &Cli, sources: &Sources, state_dir: Option<&Path>) -> Result<Outcome> {
     let store = |command| -> Result<Option<Store>> {
         if !cli.common.diff {
@@ -527,6 +551,25 @@ async fn run(cli: &Cli, sources: &Sources, state_dir: Option<&Path>) -> Result<O
                     let reports: Vec<_> = found.into_iter().map(|(report, _)| report).collect();
                     DOMAINS.plain(&reports, notes, format, style)
                 }
+            }
+        }
+        Command::Stack { file } => {
+            let requests = stack::read(&read_text(file)?)
+                .map_err(|reason| anyhow::anyhow!("cannot use {}: {reason}", name_of(file)))?;
+            let store = store("stack")?;
+            let (reports, notes) = components::look_up(sources, requests).await;
+            match store {
+                Some(store) => {
+                    let subjects = reports
+                        .into_iter()
+                        .map(|report| {
+                            let before = store.read(&report.target);
+                            (diff::component_subject(report, true), before)
+                        })
+                        .collect();
+                    COMPONENTS.changes(&store, subjects, notes, format, style)
+                }
+                None => COMPONENTS.plain(&reports, notes, format, style),
             }
         }
     };

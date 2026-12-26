@@ -5,10 +5,10 @@ use std::error::Error;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::Duration;
 
-use reqwest::header::{LINK, RETRY_AFTER};
+use reqwest::header::{CONTENT_TYPE, LINK, RETRY_AFTER};
 use reqwest::{Client, Response, StatusCode, redirect};
-use serde::Deserialize;
 use serde::de::DeserializeOwned;
+use serde::{Deserialize, Serialize};
 use tokio::sync::Semaphore;
 
 /// Largest answer that is read, in bytes. The largest there is, the KEV
@@ -26,6 +26,15 @@ const MAX_WAIT: Duration = Duration::from_secs(5);
 /// Time allowed for a request from which one that ran out of it is not made
 /// again. Waiting as long a second time is not worth it.
 const LONG: Duration = Duration::from_secs(30);
+
+/// What the reason starts with when an answer did not come in time.
+const SILENT: &str = "did not answer within";
+
+/// Whether `error`, from an [`Api`], says that an answer did not come in time,
+/// as opposed to a source that cannot be reached or refuses.
+pub fn is_silence(error: &str) -> bool {
+    error.contains(SILENT)
+}
 
 /// How long to wait before the first retry. Each further one waits longer
 /// by as much.
@@ -53,6 +62,8 @@ pub struct Api {
     name: &'static str,
     client: Client,
     settings: Settings,
+    /// Whether a request that got no answer in time is worth making again.
+    is_patient: bool,
     permits: Semaphore,
     failures: AtomicUsize,
 }
@@ -87,8 +98,18 @@ impl Api {
             name,
             client,
             settings,
+            is_patient: settings.timeout < LONG,
             permits: Semaphore::new(at_once),
             failures: AtomicUsize::new(0),
+        }
+    }
+
+    /// Makes no request again that got no answer in time, for a source that
+    /// then never gives one.
+    pub fn impatient(self) -> Self {
+        Api {
+            is_patient: false,
+            ..self
         }
     }
 
@@ -100,6 +121,27 @@ impl Api {
 
     /// Like [`Api::get`], for a source that gives its answer in pages.
     pub async fn page<T: DeserializeOwned>(&self, url: &str) -> Result<Option<Page<T>>, String> {
+        self.ask(url, None).await
+    }
+
+    /// Like [`Api::get`], for a source that takes its question as JSON.
+    pub async fn post<T: DeserializeOwned>(
+        &self,
+        url: &str,
+        question: &impl Serialize,
+    ) -> Result<Option<T>, String> {
+        let question = serde_json::to_string(question).expect("questions serialize to JSON");
+        Ok(self
+            .ask(url, Some(&question))
+            .await?
+            .map(|page| page.content))
+    }
+
+    async fn ask<T: DeserializeOwned>(
+        &self,
+        url: &str,
+        question: Option<&str>,
+    ) -> Result<Option<Page<T>>, String> {
         let _permit = self.permits.acquire().await.expect("never closed");
         if self.failures.load(Ordering::Relaxed) >= GIVE_UP_AFTER {
             return Err(format!(
@@ -107,7 +149,7 @@ impl Api {
                 self.name
             ));
         }
-        let outcome = self.try_often(url).await;
+        let outcome = self.try_often(url, question).await;
         match outcome {
             Ok(_) => self.failures.store(0, Ordering::Relaxed),
             Err(_) => {
@@ -117,10 +159,14 @@ impl Api {
         outcome.map_err(|reason| format!("{} {reason}", self.name))
     }
 
-    async fn try_often<T: DeserializeOwned>(&self, url: &str) -> Result<Option<Page<T>>, String> {
+    async fn try_often<T: DeserializeOwned>(
+        &self,
+        url: &str,
+        question: Option<&str>,
+    ) -> Result<Option<Page<T>>, String> {
         let mut attempt = 0;
         loop {
-            let (reason, wait) = match self.attempt(url).await {
+            let (reason, wait) = match self.attempt(url, question).await {
                 Ok(answer) => return Ok(answer),
                 Err(Failure::Final(reason)) => return Err(reason),
                 Err(Failure::Passing(reason, wait)) => (reason, wait),
@@ -134,10 +180,20 @@ impl Api {
         }
     }
 
-    async fn attempt<T: DeserializeOwned>(&self, url: &str) -> Result<Option<Page<T>>, Failure> {
-        let mut response = self
-            .client
-            .get(url)
+    async fn attempt<T: DeserializeOwned>(
+        &self,
+        url: &str,
+        question: Option<&str>,
+    ) -> Result<Option<Page<T>>, Failure> {
+        let request = match question {
+            None => self.client.get(url),
+            Some(question) => self
+                .client
+                .post(url)
+                .header(CONTENT_TYPE, "application/json")
+                .body(question.to_string()),
+        };
+        let mut response = request
             .timeout(self.settings.timeout)
             .send()
             .await
@@ -183,8 +239,8 @@ impl Api {
     fn broken(&self, error: &reqwest::Error) -> Failure {
         let reason = if error.is_timeout() {
             let seconds = self.settings.timeout.as_secs();
-            let reason = format!("did not answer within {seconds} s");
-            if self.settings.timeout >= LONG {
+            let reason = format!("{SILENT} {seconds} s");
+            if !self.is_patient {
                 return Failure::Final(reason);
             }
             reason

@@ -1,8 +1,8 @@
 [package]
 name = "zvado_recon"
-version = "0.3.0"
+version = "0.4.0"
 edition = "2024"
-description = "zrecon: look up what public sources know of an IP address, a domain or a CVE, and rank the vulnerabilities by what to fix first"
+description = "zrecon: look up what public sources know of an IP address, a domain, the software of a site or a CVE, and rank the vulnerabilities by what to fix first"
 license = "MIT OR Apache-2.0"
 readme = "README.md"
 keywords = ["cve", "epss", "kev", "recon", "security"]

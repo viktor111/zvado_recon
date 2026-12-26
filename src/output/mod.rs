@@ -5,6 +5,7 @@
 //! at. All text is therefore passed through [`clean`] before it is laid out,
 //! and laid out by the columns it occupies rather than by its length.
 
+mod components;
 mod diff;
 mod domain;
 mod host;
@@ -18,6 +19,7 @@ use crate::text::{clean, pad, truncate, width, wrap};
 
 use crate::vuln::{Tier, Vuln};
 
+pub use components::{component_cards, component_table};
 pub use diff::{change_cards, change_table};
 pub use domain::{domain_cards, domain_table};
 pub use host::{host_cards, host_table};

@@ -1,8 +1,8 @@
 # zrecon
 
-`zrecon` looks up what public sources already know of an IP address, a domain
-or a CVE, and ranks the vulnerabilities by what to fix first: the ones that are being
-exploited, then the ones that are likely to be.
+`zrecon` looks up what public sources already know of an IP address, a domain,
+the software of a site or a CVE, and ranks the vulnerabilities by what to fix
+first: the ones that are being exploited, then the ones that are likely to be.
 
 ```
 $ zrecon ip scanme.nmap.org
@@ -47,6 +47,7 @@ zrecon ip -f servers.txt -o table           # targets from a file, one row each
 zrecon domain example.com                   # its subdomains, and where they lead
 zrecon domain example.com -o table          # one row per subdomain
 zrecon domain example.com --diff            # only what changed since last time
+zss example.com -o json | zrecon stack -    # the software zss finds on a site
 zrecon cve CVE-2021-44228 CVE-2024-3094     # what is known of these CVEs
 trivy image nginx | zrecon cve -f -         # rank what another scanner found
 zrecon cve -f report.txt -o json            # for scripts
@@ -55,6 +56,7 @@ zrecon cve -f report.txt -o json            # for scripts
 - **`zrecon ip`** takes addresses, host names and URLs. In a file, there is one
   per line, and `#` starts a comment.
 - **`zrecon domain`** takes domains (see [Domains](#domains)).
+- **`zrecon stack`** takes the JSON of `zss` (see [Software of a site](#software-of-a-site)).
 - **`zrecon cve`** takes CVE IDs. In a file, it finds every CVE that is named,
   whatever else the file holds: a report, a log, JSON.
 
@@ -110,6 +112,38 @@ A card for each address with exploited CVEs or a high EPSS score follows.
 - crt.sh is often overloaded. When it fails, Cert Spotter is asked, which knows
   only names with a certificate that is still valid, and answers about 10 such
   requests per hour without an account. A note says when this happened.
+
+## Software of a site
+
+`zss`, the stack scanner, tells what a site is built with. `zrecon stack` looks
+up each version that it found:
+
+```
+$ zss example.com -o json | zrecon stack -
+╭─ example.com ────────────────────────────────────────────────── 2 EXPLOITED ─╮
+│ Checked   nginx 1.18.0, jQuery 1.9.0                                         │
+│ Unchecked React (no version), IIS 10.0 (no source covers it)                 │
+│                                                                              │
+│           nginx 1.18.0  30 known, fixed in 1.30.9                            │
+│ Fix now   CVE-2023-44487   EPSS 99.9%  CVSS  7.5  KEV 2023-10-10             │
+│ Next      CVE-2026-123007  EPSS 90.6%  CVSS  9.2                             │
+│           + 28 more (--all)                                                  │
+│                                                                              │
+│           jQuery 1.9.0  3 known, fixed in 3.5.0                              │
+│ Fix now   CVE-2020-11023  EPSS 84.9%  CVSS  6.9  KEV 2025-01-23              │
+│ Next      CVE-2019-11358  EPSS 86.8%  CVSS  6.1                              │
+│           CVE-2015-9251   EPSS 29.7%  CVSS  6.1                              │
+╰──────────────────────────────────────────────────────────────────────────────╯
+```
+
+- **Fixed in** is the version that is rid of everything that has a fix.
+- **Unchecked** names what could not be looked up, and why: `zss` found no
+  version, or only a part of it, or no source has that software.
+- A flaw without a CVE goes by the ID of its advisory and has no EPSS score.
+  Those that are neither exploited nor likely to be are therefore ranked by
+  severity first.
+- CVEs from before 2020 come from CVEDB, which goes by version lists and not
+  by ranges, and is less exact.
 
 ## Changes
 
@@ -194,6 +228,7 @@ note on stderr and does not change the exit code.
 | [EPSS](https://www.first.org/epss/) | How likely a CVE is to be exploited | Daily | 12 hours |
 | [CISA KEV](https://www.cisa.gov/known-exploited-vulnerabilities-catalog) | Which CVEs are exploited | As they are found | 6 hours |
 | [RIPEstat](https://stat.ripe.net) | The network of an address | | 7 days |
+| [OSV.dev](https://osv.dev) | Known vulnerabilities of software, by version | Continuously | 6 hours |
 | [crt.sh](https://crt.sh), else [Cert Spotter](https://sslmate.com/ct_search_api/) | The names under a domain | Continuously | 20 hours |
 
 KEV is read from [the copy CISA keeps on GitHub](https://github.com/cisagov/kev-data),
@@ -206,9 +241,10 @@ Spotter without an account is for personal use and evaluation. That applies to
 whoever runs `zrecon`, whatever its own license allows.
 
 **What others learn.** Each source sees what you ask it about: Shodan and RIPE
-the addresses, Shodan and FIRST the CVEs, crt.sh or Cert Spotter the domains.
-The name servers of a domain see the names that are resolved. Private addresses
-are never sent.
+the addresses, Shodan and FIRST the CVEs, crt.sh or Cert Spotter the domains,
+OSV, which Google runs, and Shodan the names and versions of software. The name
+servers of a domain see the names that are resolved. Private addresses are
+never sent.
 
 **The cache** is in `~/.cache/zrecon` (`~/Library/Caches/zrecon` on macOS,
 `%LOCALAPPDATA%\zrecon` on Windows), readable by you alone on Linux and macOS.

@@ -33,6 +33,11 @@ impl FromStr for CveId {
 }
 
 impl CveId {
+    /// The year in the identifier, which is about when it was found.
+    pub fn year(self) -> u16 {
+        self.year
+    }
+
     /// The identifier that `text` starts with, and how long it is there.
     fn at_start(text: &str) -> Option<(CveId, usize)> {
         let bytes = text.as_bytes();

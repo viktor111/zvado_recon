@@ -10,6 +10,7 @@ use std::path::{Path, PathBuf};
 
 use serde::{Deserialize, Serialize};
 
+use crate::components;
 use crate::domain::{self, State};
 use crate::files;
 use crate::host;
@@ -139,8 +140,9 @@ pub enum Kind {
     Name,
     Address,
     Port,
-    Vuln,
+    /// Before what is known against it, which a new version explains.
     Software,
+    Vuln,
 }
 
 impl Kind {
@@ -555,15 +557,20 @@ fn tiers(vulns: &[Vuln]) -> BTreeMap<String, Tier> {
         .collect()
 }
 
-/// Says so if some CVE may be exploited without anyone being able to tell.
-fn doubt<'a>(vulns: impl Iterator<Item = &'a Vuln>) -> Option<String> {
-    match vulns.filter(|vuln| vuln.exploited.is_none()).count() {
+/// Says so if there are CVEs that may be exploited without anyone being able
+/// to tell.
+fn doubt(vulns: usize) -> Option<String> {
+    match vulns {
         0 => None,
         1 => Some("no source could say whether 1 CVE is exploited".into()),
         many => Some(format!(
             "no source could say whether {many} CVEs are exploited"
         )),
     }
+}
+
+fn unsure<'a>(vulns: impl Iterator<Item = &'a Vuln>) -> usize {
+    vulns.filter(|vuln| vuln.exploited.is_none()).count()
 }
 
 /// Puts the reports on the addresses of one target together.
@@ -658,8 +665,47 @@ fn hosts(reports: &[host::Report], counts: impl Fn(&host::Report) -> bool) -> (L
         };
         errors.push(format!("{}{error}{more}", address.unwrap_or_default()));
     }
-    errors.extend(doubt(reports.iter().flat_map(|report| &report.vulns)));
+    let vulns = reports.iter().flat_map(|report| &report.vulns);
+    errors.extend(doubt(unsure(vulns)));
     (look, errors)
+}
+
+/// `is_listed` says whether the software itself counts, or only what is known
+/// against it.
+pub fn component_subject(
+    report: components::Report,
+    is_listed: bool,
+) -> Subject<components::Report> {
+    let mut place = Place::default();
+    if is_listed {
+        place.software.extend(report.checked.iter().cloned());
+    }
+    for component in &report.components {
+        for flaw in &component.flaws {
+            let what = format!("{} in {}", flaw.id, component.name);
+            place.vulns.insert(what, flaw.status);
+        }
+    }
+    let look = Look {
+        places: BTreeMap::from([(String::new(), place)]),
+        ..Look::default()
+    };
+    let unsure = report.flaws().filter(|flaw| flaw.exploited.is_none());
+    let unsure = doubt(unsure.count());
+    Subject {
+        target: report.target.clone(),
+        // Of a part that was not looked up, nothing can be said to be gone.
+        look: report.error.is_none().then_some(look),
+        errors: report.error.iter().cloned().chain(unsure).collect(),
+        // This one holds for everything that was shown before as well.
+        notes: report
+            .notes
+            .iter()
+            .filter(|note| *note != components::UNPROVEN)
+            .cloned()
+            .collect(),
+        reports: vec![report],
+    }
 }
 
 /// All CVEs that are followed go under one name, whichever were asked for.
@@ -675,7 +721,7 @@ pub fn vuln_subject(vulns: Vec<Vuln>) -> Subject<Vuln> {
             partial: true,
             ..Look::default()
         }),
-        errors: doubt(vulns.iter()).into_iter().collect(),
+        errors: doubt(unsure(vulns.iter())).into_iter().collect(),
         notes: Vec::new(),
         reports: vulns,
     }

@@ -5,6 +5,7 @@ pub mod cvedb;
 pub mod epss;
 pub mod internetdb;
 pub mod kev;
+pub mod osv;
 pub mod ripestat;
 
 use std::collections::HashMap;
@@ -22,6 +23,7 @@ pub struct Endpoints {
     pub ripestat: String,
     pub crtsh: String,
     pub certspotter: String,
+    pub osv: String,
 }
 
 impl Default for Endpoints {
@@ -39,6 +41,7 @@ impl Default for Endpoints {
             ripestat: "https://stat.ripe.net/data".into(),
             crtsh: "https://crt.sh".into(),
             certspotter: "https://api.certspotter.com".into(),
+            osv: "https://api.osv.dev".into(),
         }
     }
 }

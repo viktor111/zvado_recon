@@ -37,6 +37,7 @@ pub fn endpoints(server: &Server) -> Endpoints {
         ripestat: server.url("/ripestat"),
         crtsh: server.url("/crtsh"),
         certspotter: server.url("/certspotter"),
+        osv: server.url("/osv"),
     }
 }
 
@@ -111,6 +112,9 @@ struct Answer {
 struct State {
     /// What is answered at each path, in turn. The last answer stays.
     answers: HashMap<String, VecDeque<Answer>>,
+    /// What is answered at a path to a question that has some text in it.
+    /// Comes before the others.
+    about: Vec<(String, String, Answer)>,
     asked: HashMap<String, usize>,
 }
 
@@ -158,6 +162,17 @@ impl Server {
             .entry(path.to_string())
             .or_default()
             .push_back(answer);
+    }
+
+    /// Answers questions sent to `path` that have `text` in them.
+    pub fn answer_about(&self, path: &str, text: &str, status: u16, body: &str) {
+        let answer = Answer {
+            status,
+            headers: String::new(),
+            body: body.to_string(),
+        };
+        let mut state = self.state.lock().unwrap();
+        state.about.insert(0, (path.into(), text.into(), answer));
     }
 
     /// Makes this the one answer at `path`.
@@ -244,13 +259,28 @@ async fn serve(mut stream: TcpStream, state: Arc<Mutex<State>>) {
         }
     }
     let request = String::from_utf8_lossy(&request);
+    let length = request
+        .to_lowercase()
+        .split_once("content-length: ")
+        .and_then(|(_, after)| after.lines().next()?.parse().ok());
+    let mut question = vec![0; length.unwrap_or(0)];
+    if stream.read_exact(&mut question).await.is_err() {
+        return;
+    }
+    let question = String::from_utf8_lossy(&question).into_owned();
     let target = request.split(' ').nth(1).unwrap_or_default();
     let path = target.split('?').next().unwrap_or_default().to_string();
 
     let answer = {
         let mut state = state.lock().unwrap();
         *state.asked.entry(path.clone()).or_default() += 1;
+        let about = state
+            .about
+            .iter()
+            .find(|(at, text, _)| *at == path && question.contains(text));
+        let about = about.map(|(_, _, answer)| answer.clone());
         match state.answers.get_mut(&path) {
+            _ if about.is_some() => about.unwrap(),
             Some(answers) if answers.len() > 1 => answers.pop_front().unwrap(),
             Some(answers) => answers[0].clone(),
             None => Answer {

@@ -1,0 +1,451 @@
+//! OSV.dev: which versions of a package have known vulnerabilities, as its
+//! registry, GitHub, RustSec, Bitnami and others report them.
+//!
+//! Free for any use, without a key.
+
+use std::cmp::Ordering;
+use std::collections::{BTreeMap, HashMap};
+use std::path::Path;
+use std::time::Duration;
+
+use futures_util::future::join_all;
+use serde::{Deserialize, Serialize};
+use serde_json::{Value, json};
+
+use crate::cache::Cache;
+use crate::http::Api;
+use crate::version;
+
+/// Advisories are added as they come in.
+const LIFETIME: Duration = Duration::from_secs(6 * 3600);
+
+/// Most packages that OSV takes in one question.
+const BATCH: usize = 1000;
+
+/// Up to this many packages are asked about one by one. With more, it is
+/// asked first which of them have anything.
+const FEW: usize = 8;
+
+/// Most pages that are read about one package.
+const MAX_PAGES: usize = 10;
+
+/// Longest description that is kept, in characters.
+const MAX_SUMMARY: usize = 400;
+
+/// One version of a package.
+#[derive(Debug, Clone, PartialEq, Eq, Hash, PartialOrd, Ord)]
+pub struct Package {
+    /// As OSV calls it, such as `npm`.
+    pub ecosystem: &'static str,
+    pub name: String,
+    pub version: String,
+}
+
+impl Package {
+    pub fn new(ecosystem: &'static str, name: &str, version: &str) -> Package {
+        Package {
+            ecosystem,
+            name: name.to_string(),
+            version: version.to_string(),
+        }
+    }
+
+    fn key(&self) -> String {
+        format!("{}/{}@{}", self.ecosystem, self.name, self.version)
+    }
+
+    fn question(&self) -> Value {
+        json!({
+            "package": {"ecosystem": self.ecosystem, "name": self.name},
+            "version": self.version,
+        })
+    }
+}
+
+/// In the order from least to most severe.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum Severity {
+    Low,
+    Moderate,
+    High,
+    Critical,
+}
+
+impl Severity {
+    fn from_word(word: &str) -> Option<Severity> {
+        match word.to_ascii_lowercase().as_str() {
+            "low" => Some(Severity::Low),
+            "moderate" | "medium" => Some(Severity::Moderate),
+            "high" => Some(Severity::High),
+            "critical" => Some(Severity::Critical),
+            _ => None,
+        }
+    }
+
+    /// As CVSS itself puts its scores into words.
+    pub fn from_cvss(score: f64) -> Severity {
+        match score {
+            9.0.. => Severity::Critical,
+            7.0.. => Severity::High,
+            4.0.. => Severity::Moderate,
+            _ => Severity::Low,
+        }
+    }
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Severity::Low => "low",
+            Severity::Moderate => "moderate",
+            Severity::High => "high",
+            Severity::Critical => "critical",
+        }
+    }
+}
+
+/// What one body says of a vulnerability in a package. Several may report the
+/// same one, each under an ID of its own.
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+pub struct Advisory {
+    pub id: String,
+    pub aliases: Vec<String>,
+    pub summary: Option<String>,
+    pub severity: Option<Severity>,
+    /// The day it was published, as `2021-12-10`.
+    pub published: Option<String>,
+    /// The first version after the one asked about that is not affected.
+    pub fixed: Option<String>,
+    /// For what is no vulnerability by itself, what it is, such as
+    /// `unmaintained`.
+    pub informational: Option<String>,
+}
+
+#[derive(Deserialize)]
+struct BatchReply {
+    #[serde(default)]
+    results: Vec<Hits>,
+}
+
+#[derive(Deserialize)]
+struct Hits {
+    #[serde(default)]
+    vulns: Vec<Value>,
+    next_page_token: Option<String>,
+}
+
+#[derive(Deserialize)]
+struct Reply {
+    #[serde(default)]
+    vulns: Vec<Record>,
+    next_page_token: Option<String>,
+}
+
+#[derive(Deserialize)]
+struct Record {
+    id: String,
+    #[serde(default)]
+    aliases: Vec<String>,
+    summary: Option<String>,
+    details: Option<String>,
+    published: Option<String>,
+    withdrawn: Option<String>,
+    #[serde(default)]
+    affected: Vec<Affected>,
+    #[serde(default)]
+    database_specific: Value,
+}
+
+#[derive(Deserialize)]
+struct Affected {
+    package: Option<Named>,
+    #[serde(default)]
+    ranges: Vec<Range>,
+    #[serde(default)]
+    database_specific: Value,
+}
+
+#[derive(Deserialize)]
+struct Named {
+    ecosystem: String,
+    name: String,
+}
+
+#[derive(Deserialize)]
+struct Range {
+    #[serde(rename = "type")]
+    kind: String,
+    #[serde(default)]
+    events: Vec<BTreeMap<String, Value>>,
+}
+
+impl Record {
+    fn into_advisory(self, package: &Package) -> Advisory {
+        let affected: Vec<&Affected> = self
+            .affected
+            .iter()
+            .filter(|affected| {
+                affected.package.as_ref().is_some_and(|named| {
+                    named.ecosystem == package.ecosystem
+                        && named.name.eq_ignore_ascii_case(&package.name)
+                })
+            })
+            .collect();
+        // Of the versions that end a range, the closest is the end of the
+        // one that this version is in.
+        let fixed = affected
+            .iter()
+            .flat_map(|affected| &affected.ranges)
+            .filter(|range| range.kind != "GIT")
+            .flat_map(|range| &range.events)
+            .filter_map(|event| event.get("fixed")?.as_str())
+            .filter(|fixed| version::compare(fixed, &package.version) == Ordering::Greater)
+            .min_by(|a, b| version::compare(a, b));
+        let informational = affected
+            .iter()
+            .find_map(|affected| affected.database_specific["informational"].as_str());
+        let has_text = |text: &String| !text.trim().is_empty();
+        let summary = self.summary.filter(has_text);
+        let summary = summary.or_else(|| self.details.filter(has_text));
+        Advisory {
+            fixed: fixed.map(str::to_string),
+            informational: informational.map(str::to_string),
+            severity: self.database_specific["severity"]
+                .as_str()
+                .and_then(Severity::from_word),
+            summary: summary.map(|summary| summary.chars().take(MAX_SUMMARY).collect()),
+            published: self
+                .published
+                .and_then(|time| time.get(..10).map(str::to_string)),
+            aliases: self.aliases,
+            id: self.id,
+        }
+    }
+}
+
+/// What was found out about some packages.
+#[derive(Default)]
+pub struct Checked {
+    /// The advisories for each package that there was an answer about.
+    pub found: HashMap<Package, Vec<Advisory>>,
+    /// The first reason why there was none about another.
+    pub error: Option<String>,
+}
+
+pub struct Osv {
+    api: Api,
+    base: String,
+    cache: Cache<Vec<Advisory>>,
+}
+
+impl Osv {
+    pub fn new(api: Api, base: &str, cache_dir: Option<&Path>) -> Self {
+        Osv {
+            api,
+            base: base.to_string(),
+            cache: Cache::open(cache_dir, "osv", LIFETIME),
+        }
+    }
+
+    pub async fn look_up(&self, packages: &[Package]) -> Checked {
+        let mut checked = Checked::default();
+        let mut missing = Vec::new();
+        for package in packages {
+            match self.cache.get(&package.key()) {
+                Some(advisories) => {
+                    checked.found.insert(package.clone(), advisories);
+                }
+                None => missing.push(package),
+            }
+        }
+
+        let mut to_ask = Vec::new();
+        if missing.len() <= FEW {
+            to_ask = missing;
+        } else {
+            let batches = missing.chunks(BATCH);
+            for (batch, hits) in
+                join_all(batches.map(async |batch| (batch, self.have_any(batch).await))).await
+            {
+                match hits {
+                    Ok(hits) => {
+                        for (package, has_any) in batch.iter().zip(hits) {
+                            if has_any {
+                                to_ask.push(*package);
+                            } else {
+                                self.cache.put(&package.key(), Vec::new());
+                                checked.found.insert((*package).clone(), Vec::new());
+                            }
+                        }
+                    }
+                    Err(error) => {
+                        checked.error.get_or_insert(error);
+                    }
+                }
+            }
+        }
+
+        let asked = join_all(to_ask.iter().map(|package| self.advisories(package))).await;
+        for (package, advisories) in to_ask.into_iter().zip(asked) {
+            match advisories {
+                Ok(advisories) => {
+                    self.cache.put(&package.key(), advisories.clone());
+                    checked.found.insert(package.clone(), advisories);
+                }
+                Err(error) => {
+                    checked.error.get_or_insert(error);
+                }
+            }
+        }
+        checked
+    }
+
+    /// Whether there is anything about each of `packages`.
+    async fn have_any(&self, packages: &[&Package]) -> Result<Vec<bool>, String> {
+        let questions: Vec<Value> = packages.iter().map(|package| package.question()).collect();
+        let url = format!("{}/v1/querybatch", self.base);
+        let reply: Option<BatchReply> = self.api.post(&url, &json!({"queries": questions})).await?;
+        let results = reply.map(|reply| reply.results).unwrap_or_default();
+        // The answers are told apart by their order alone.
+        if results.len() != packages.len() {
+            return Err("OSV did not answer about every package".into());
+        }
+        Ok(results
+            .iter()
+            .map(|hits| !hits.vulns.is_empty() || hits.next_page_token.is_some())
+            .collect())
+    }
+
+    async fn advisories(&self, package: &Package) -> Result<Vec<Advisory>, String> {
+        let url = format!("{}/v1/query", self.base);
+        let mut question = package.question();
+        let mut advisories = Vec::new();
+        for _ in 0..MAX_PAGES {
+            let reply: Option<Reply> = self.api.post(&url, &question).await?;
+            let Some(reply) = reply else {
+                return Err("OSV answered 404 Not Found".into());
+            };
+            let current = reply
+                .vulns
+                .into_iter()
+                .filter(|record| record.withdrawn.is_none());
+            advisories.extend(current.map(|record| record.into_advisory(package)));
+            match reply.next_page_token.filter(|token| !token.is_empty()) {
+                Some(token) => question["page_token"] = token.into(),
+                None => return Ok(advisories),
+            }
+        }
+        Err(format!("OSV has more on {} than is read", package.name))
+    }
+
+    pub fn save(&self) -> std::io::Result<()> {
+        self.cache.save()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::testing::{Server, sources};
+
+    const RECORD: &str = r#"{
+        "id": "GHSA-aaaa", "aliases": ["CVE-2020-0001"], "summary": " ", "details": "Long\ntext",
+        "published": "2020-04-29T22:18:55Z", "database_specific": {"severity": "MODERATE"},
+        "affected": [
+            {"package": {"ecosystem": "npm", "name": "other"},
+             "ranges": [{"type": "SEMVER", "events": [{"introduced": "0"}, {"fixed": "1.9.1"}]}]},
+            {"package": {"ecosystem": "npm", "name": "jQuery"},
+             "ranges": [
+                {"type": "GIT", "events": [{"introduced": "0"}, {"fixed": "9bcd1f"}]},
+                {"type": "SEMVER", "events": [{"introduced": "0"}, {"fixed": "1.8.0"}]},
+                {"type": "SEMVER", "events": [{"introduced": "1.9.0"}, {"fixed": "1.12.0"}]},
+                {"type": "SEMVER", "events": [{"introduced": "2.0.0"}, {"fixed": "2.2.0"}]}]}
+        ]}"#;
+
+    fn jquery() -> Package {
+        Package::new("npm", "jquery", "1.9.0")
+    }
+
+    #[tokio::test]
+    async fn the_fix_is_the_one_of_the_same_line() {
+        let server = Server::start().await;
+        server.answer("/osv/v1/query", 200, &format!(r#"{{"vulns":[{RECORD}]}}"#));
+        let checked = sources(&server, None).osv.look_up(&[jquery()]).await;
+        let advisory = &checked.found[&jquery()][0];
+        assert_eq!(advisory.fixed.as_deref(), Some("1.12.0"));
+        assert_eq!(advisory.severity, Some(Severity::Moderate));
+        assert_eq!(advisory.summary.as_deref(), Some("Long\ntext"));
+        assert_eq!(advisory.published.as_deref(), Some("2020-04-29"));
+    }
+
+    #[tokio::test]
+    async fn all_pages_are_read_and_what_was_withdrawn_is_left_out() {
+        let server = Server::start().await;
+        let first = r#"{"vulns":[{"id":"A"},{"id":"B","withdrawn":"2024-01-01T00:00:00Z"}],"next_page_token":"more"}"#;
+        server.answer("/osv/v1/query", 200, first);
+        server.answer_about(
+            "/osv/v1/query",
+            "page_token",
+            200,
+            r#"{"vulns":[{"id":"C"}]}"#,
+        );
+        let checked = sources(&server, None).osv.look_up(&[jquery()]).await;
+        let ids: Vec<&str> = checked.found[&jquery()]
+            .iter()
+            .map(|advisory| advisory.id.as_str())
+            .collect();
+        assert_eq!(ids, ["A", "C"]);
+    }
+
+    #[tokio::test]
+    async fn of_many_packages_only_those_with_something_are_asked_about() {
+        let packages: Vec<Package> = (0..20)
+            .map(|number| Package::new("npm", &format!("package-{number:02}"), "1.0.0"))
+            .collect();
+        let server = Server::start().await;
+        let mut hits = vec!["{}"; 20];
+        hits[7] = r#"{"vulns":[{"id":"A","modified":"x"}]}"#;
+        hits[9] = r#"{"next_page_token":"more"}"#;
+        let body = format!(r#"{{"results":[{}]}}"#, hits.join(","));
+        server.answer("/osv/v1/querybatch", 200, &body);
+        server.answer("/osv/v1/query", 200, "{}");
+        server.answer_about(
+            "/osv/v1/query",
+            "package-07",
+            200,
+            r#"{"vulns":[{"id":"A"}]}"#,
+        );
+        let osv = sources(&server, None).osv;
+        for _ in 0..2 {
+            let checked = osv.look_up(&packages).await;
+            assert_eq!(checked.found.len(), 20);
+            assert_eq!(checked.found[&packages[7]][0].id, "A");
+            assert!(checked.error.is_none());
+        }
+        assert_eq!(server.asked("/osv/v1/querybatch"), 1);
+        assert_eq!(server.asked("/osv/v1/query"), 2);
+    }
+
+    #[tokio::test]
+    async fn no_answer_is_not_the_same_as_nothing_known() {
+        let packages: Vec<Package> = (0..20)
+            .map(|number| Package::new("npm", &format!("package-{number}"), "1.0.0"))
+            .collect();
+        // One answer too few, and it is not known whose is missing.
+        let short = format!(r#"{{"results":[{}]}}"#, vec!["{}"; 19].join(","));
+        for (status, body) in [(403, ""), (200, short.as_str()), (200, "[]"), (404, "{}")] {
+            let server = Server::start().await;
+            server.answer("/osv/v1/querybatch", status, body);
+            let checked = sources(&server, None).osv.look_up(&packages).await;
+            assert!(
+                checked.found.is_empty() && checked.error.is_some(),
+                "{status}"
+            );
+            server.answer("/osv/v1/query", status, "[");
+            let checked = sources(&server, None).osv.look_up(&packages[..1]).await;
+            assert!(
+                checked.found.is_empty() && checked.error.is_some(),
+                "{status}"
+            );
+        }
+    }
+}
