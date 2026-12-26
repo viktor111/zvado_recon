@@ -1,6 +1,6 @@
 [package]
 name = "zvado_recon"
-version = "0.5.0"
+version = "0.5.1"
 edition = "2024"
 description = "zrecon: look up what public sources know of an IP address, a domain, the software of a site or a project, or a CVE, and rank the vulnerabilities by what to fix first"
 license = "MIT OR Apache-2.0"
@@ -19,7 +19,7 @@ hickory-resolver = "0.26.4"
 futures-util = { version = "0.3.34", default-features = false, features = ["std"] }
 psl = "2.1.283"
 reqwest = { version = "0.13.5", default-features = false, features = ["rustls", "http2", "gzip", "brotli"] }
-serde = { version = "1.0.230", features = ["derive"] }
+serde = { version = "1.0.230", features = ["derive", "rc"] }
 serde_json = "1.0.157"
 terminal_size = "0.4.4"
 tokio = { version = "1.55.0", features = ["rt-multi-thread", "macros", "net", "time", "sync"] }

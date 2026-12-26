@@ -66,10 +66,29 @@ fn rows(report: &Report, style: Style) -> Vec<Row> {
         rows.extend(wrapped("Error", error, room, MAX_LINES, Paint::Plain));
     }
     if let Some(source) = &report.source {
-        let found = format!(
-            "{} from certificate logs ({source})",
-            count(report.names.len(), "name")
-        );
+        // The domain itself is there in any case, and so are names that were
+        // there the time before.
+        let logged = report.names.iter();
+        let logged = logged.filter(|name| name.certificates.is_some()).count();
+        let others = report.names.len() - logged;
+        let more = match others {
+            0 => String::new(),
+            1 if report
+                .names
+                .iter()
+                .any(|name| name.certificates.is_none() && name.name == report.domain) =>
+            {
+                ", and the domain itself".to_string()
+            }
+            others => format!(", and {} without a certificate", count(others, "name")),
+        };
+        let found = match logged {
+            0 => format!("none in the certificate logs ({source}){more}"),
+            _ => format!(
+                "{} from certificate logs ({source}){more}",
+                count(logged, "name")
+            ),
+        };
         rows.extend(wrapped("Names", &found, room, 2, Paint::Plain));
         let states = states(report);
         rows.extend(wrapped("", &states, room, 2, Paint::Plain));

@@ -15,7 +15,7 @@ use serde::Serialize;
 
 use crate::host::Status;
 
-use crate::text::{clean, pad, truncate, width, wrap};
+use crate::text::{acts_on_a_terminal, clean, keep_end, pad, truncate, width, wrap};
 
 use crate::vuln::{Tier, Vuln};
 
@@ -92,6 +92,7 @@ fn status_paint(status: Status) -> Paint {
         Status::Error | Status::Exploited => Paint::Red,
         Status::HighEpss => Paint::Yellow,
         Status::Known => Paint::Cyan,
+        Status::Incomplete => Paint::Yellow,
         Status::Clear => Paint::Green,
         Status::NoData => Paint::Dim,
     }
@@ -162,13 +163,10 @@ fn card_width(style: Style) -> usize {
 /// `text` in at most `room` columns. A path loses its start, as it says most at
 /// its end.
 fn title(text: &str, room: usize) -> String {
-    let is_path = text.contains('/') && !text.contains("://");
-    if !is_path || width(text) <= room {
-        return truncate(text, room);
+    match text.contains('/') && !text.contains("://") {
+        true => keep_end(text, room),
+        false => truncate(text, room),
     }
-    let cuts = text.char_indices().map(|(index, _)| &text[index..]);
-    let end = cuts.into_iter().find(|end| width(end) < room);
-    format!("…{}", end.unwrap_or_default())
 }
 
 fn draw(out: &mut String, card: &Card, style: Style) {
@@ -284,7 +282,14 @@ fn table(headers: &[&str], rows: Vec<(Vec<String>, Paint)>, color: bool) -> Stri
                 }
             })
             .collect();
-        format!("{}\n", cells.join("  ").trim_end())
+        let line = cells.join("  ");
+        // What GitHub Actions takes for a command to itself, if two colons
+        // start a line and two more follow.
+        let line = match line.trim_start().strip_prefix("::") {
+            Some(rest) if rest.contains("::") => format!(": :{rest}"),
+            _ => line,
+        };
+        format!("{}\n", line.trim_end())
     };
 
     let mut out = line(headers, Paint::Plain);
@@ -295,8 +300,22 @@ fn table(headers: &[&str], rows: Vec<(Vec<String>, Paint)>, color: bool) -> Stri
     out
 }
 
+/// JSON allows most control characters to stand as they are. They are escaped
+/// here, for whoever looks at it in a terminal.
 pub fn json<T: Serialize>(items: &[T]) -> String {
-    let mut out = serde_json::to_string_pretty(items).expect("reports serialize to JSON");
+    let json = serde_json::to_string_pretty(items).expect("reports serialize to JSON");
+    let mut out = String::with_capacity(json.len() + 1);
+    // Between the strings there is nothing of the kind but line ends.
+    for c in json.chars() {
+        match c {
+            c if c != '\n' && acts_on_a_terminal(c) => {
+                out.push_str(&format!("\\u{:04x}", u32::from(c)));
+            }
+            // As in `clean`.
+            '[' if out.ends_with("##") => out.push_str("\\u005b"),
+            c => out.push(c),
+        }
+    }
     out.push('\n');
     out
 }
@@ -352,6 +371,26 @@ mod tests {
         assert_eq!(title("/home/me/code/Cargo.lock", 16), "…code/Cargo.lock");
         assert_eq!(title("/日本/Cargo.lock", 14), "…本/Cargo.lock");
         assert_eq!(title("long.name.example.com", 10), "long.name…");
+    }
+
+    #[test]
+    fn json_has_nothing_that_a_terminal_acts_on() {
+        let text = "a\u{1b}[2J\u{9b}31m\u{202e}x\u{7f}\n##[error]é[ü##";
+        let out = json(&[text]);
+        let acting = |c: char| c != '\n' && acts_on_a_terminal(c);
+        assert!(!out.contains(acting) && !out.contains("##["), "{out}");
+        let back: Vec<String> = serde_json::from_str(&out).unwrap();
+        assert_eq!(back, [text]);
+    }
+
+    #[test]
+    fn no_line_of_a_table_is_a_command_to_github() {
+        let row = |first: &str| (vec![first.to_string(), "x".into()], Paint::Plain);
+        let rows = vec![row("::error title=x::bad"), row("::1"), row("a::b::c")];
+        let table = table(&["TARGET", "STATUS"], rows, false);
+        let lines: Vec<&str> = table.lines().collect();
+        assert!(lines[1].starts_with(": :error title=x::bad"), "{table}");
+        assert!(lines[2].starts_with("::1 ") && lines[3].starts_with("a::b::c"));
     }
 
     #[test]

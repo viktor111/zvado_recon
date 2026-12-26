@@ -3,7 +3,6 @@
 //!
 //! Free for any use, without a key.
 
-use std::cmp::Ordering;
 use std::collections::{BTreeMap, HashMap};
 use std::path::Path;
 use std::time::Duration;
@@ -28,6 +27,10 @@ const FEW: usize = 8;
 
 /// Most pages that are read about one package.
 const MAX_PAGES: usize = 10;
+
+/// Most advisories that are read about one package. Drupal, which has more
+/// than most, has 136 on one version.
+const MAX_ADVISORIES: usize = 5000;
 
 /// Longest description that is kept, in characters.
 const MAX_SUMMARY: usize = 400;
@@ -115,9 +118,77 @@ pub struct Advisory {
     pub published: Option<String>,
     /// The first version after the one asked about that is not affected.
     pub fixed: Option<String>,
+    /// All versions that are, as far as they are given from one to another
+    /// and not one by one.
+    pub affected: Vec<Span>,
     /// For what is no vulnerability by itself, what it is, such as
     /// `unmaintained`.
     pub informational: Option<String>,
+}
+
+/// Versions in a row that are affected.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct Span {
+    /// `0` for the first there was.
+    pub from: String,
+    pub end: End,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum End {
+    /// The first version that is not affected any more.
+    Fixed(String),
+    /// The last one that is.
+    Last(String),
+    Open,
+}
+
+impl Span {
+    fn has(&self, version: &str) -> bool {
+        let is_after = |other: &str| version::compare(version, other);
+        (self.from == "0" || is_after(&self.from).is_ge())
+            && match &self.end {
+                End::Fixed(fixed) => is_after(fixed).is_lt(),
+                End::Last(last) => is_after(last).is_le(),
+                End::Open => true,
+            }
+    }
+}
+
+impl Advisory {
+    /// Everything that the vulnerability is known as.
+    pub fn names(&self) -> impl Iterator<Item = String> {
+        std::iter::once(&self.id).chain(&self.aliases).cloned()
+    }
+
+    /// Whether it says that the package itself is made to do harm.
+    pub fn is_malicious(&self) -> bool {
+        self.names().any(|name| name.starts_with("MAL-"))
+    }
+
+    /// Whether `version` is among those affected, as far as they are given
+    /// from one to another.
+    pub fn affects(&self, version: &str) -> bool {
+        self.affected.iter().any(|span| span.has(version))
+    }
+
+    /// The versions that are named as the first without it, one for each line
+    /// of versions.
+    pub fn fixes(&self) -> impl Iterator<Item = &str> {
+        self.affected.iter().filter_map(|span| match &span.end {
+            End::Fixed(fixed) => Some(fixed.as_str()),
+            End::Last(_) | End::Open => None,
+        })
+    }
+
+    /// Whether `version` is the one with the fix, but for the day that it was
+    /// built. A server that runs Jetty `9.4.51.v20230217` says `9.4.51`,
+    /// which OSV takes for an earlier one.
+    fn is_fixed_in(&self, version: &str) -> bool {
+        let is_same = |fixed: &str| fixed != version && version::compare(fixed, version).is_eq();
+        !self.affects(version) && self.fixes().any(is_same)
+    }
 }
 
 #[derive(Deserialize)]
@@ -178,6 +249,49 @@ struct Range {
     events: Vec<BTreeMap<String, Value>>,
 }
 
+impl Range {
+    fn spans(&self) -> Vec<Span> {
+        // In the order in which they take effect at one and the same version.
+        const KINDS: [&str; 3] = ["fixed", "introduced", "last_affected"];
+        let mut events: Vec<(&str, usize)> = self
+            .events
+            .iter()
+            .flatten()
+            .filter_map(|(event, version)| {
+                let kind = KINDS.iter().position(|kind| kind == event)?;
+                Some((version.as_str()?, kind))
+            })
+            .collect();
+        events.sort_by(|a, b| {
+            let is_later = |version: &str| version != "0";
+            let by_version = || version::compare(a.0, b.0);
+            let by_start = is_later(a.0).cmp(&is_later(b.0));
+            by_start.then_with(by_version).then(a.1.cmp(&b.1))
+        });
+        let mut spans = Vec::new();
+        let mut from: Option<&str> = None;
+        for (version, kind) in events {
+            let end = match KINDS[kind] {
+                "introduced" => {
+                    from.get_or_insert(version);
+                    continue;
+                }
+                "fixed" => End::Fixed(version.to_string()),
+                _ => End::Last(version.to_string()),
+            };
+            spans.extend(from.take().map(|from| Span {
+                from: from.to_string(),
+                end,
+            }));
+        }
+        spans.extend(from.map(|from| Span {
+            from: from.to_string(),
+            end: End::Open,
+        }));
+        spans
+    }
+}
+
 impl Record {
     fn into_advisory(self, package: &Package) -> Advisory {
         let affected: Vec<&Affected> = self
@@ -190,24 +304,21 @@ impl Record {
                 })
             })
             .collect();
-        // Of the versions that end a range, the closest is the end of the
-        // one that this version is in.
-        let fixed = affected
+        let spans = affected
             .iter()
             .flat_map(|affected| &affected.ranges)
             .filter(|range| range.kind != "GIT")
-            .flat_map(|range| &range.events)
-            .filter_map(|event| event.get("fixed")?.as_str())
-            .filter(|fixed| version::compare(fixed, &package.version) == Ordering::Greater)
-            .min_by(|a, b| version::compare(a, b));
+            .flat_map(Range::spans)
+            .collect();
         let informational = affected
             .iter()
             .find_map(|affected| affected.database_specific["informational"].as_str());
         let has_text = |text: &String| !text.trim().is_empty();
         let summary = self.summary.filter(has_text);
         let summary = summary.or_else(|| self.details.filter(has_text));
-        Advisory {
-            fixed: fixed.map(str::to_string),
+        let mut advisory = Advisory {
+            fixed: None,
+            affected: spans,
             informational: informational.map(str::to_string),
             severity: self.database_specific["severity"]
                 .as_str()
@@ -218,7 +329,16 @@ impl Record {
                 .and_then(|time| time.get(..10).map(str::to_string)),
             aliases: self.aliases,
             id: self.id,
-        }
+        };
+        // Of the versions that end a span, the closest is the end of the one
+        // that this version is in.
+        let fixed = advisory
+            .fixes()
+            .filter(|fixed| version::compare(fixed, &package.version).is_gt())
+            .filter(|fixed| !advisory.affects(fixed))
+            .min_by(|a, b| version::compare(a, b));
+        advisory.fixed = fixed.map(str::to_string);
+        advisory
     }
 }
 
@@ -329,9 +449,17 @@ impl Osv {
                 .into_iter()
                 .filter(|record| record.withdrawn.is_none());
             advisories.extend(current.map(|record| record.into_advisory(package)));
+            if advisories.len() > MAX_ADVISORIES {
+                break;
+            }
             match reply.next_page_token.filter(|token| !token.is_empty()) {
                 Some(token) => question["page_token"] = token.into(),
-                None => return Ok(advisories),
+                None => {
+                    if package.ecosystem == "Maven" {
+                        advisories.retain(|advisory| !advisory.is_fixed_in(&package.version));
+                    }
+                    return Ok(advisories);
+                }
             }
         }
         Err(format!("OSV has more on {} than is read", package.name))
@@ -375,6 +503,62 @@ mod tests {
         assert_eq!(advisory.severity, Some(Severity::Moderate));
         assert_eq!(advisory.summary.as_deref(), Some("Long\ntext"));
         assert_eq!(advisory.published.as_deref(), Some("2020-04-29"));
+    }
+
+    #[test]
+    fn ranges_are_read_whatever_order_they_are_in() {
+        let spans = |events: &str| -> Vec<String> {
+            let json = format!(r#"{{"type":"SEMVER","events":[{events}]}}"#);
+            let range: Range = serde_json::from_str(&json).unwrap();
+            let shown = range.spans().into_iter().map(|span| match span.end {
+                End::Fixed(fixed) => format!("{}..{fixed}", span.from),
+                End::Last(last) => format!("{}..={last}", span.from),
+                End::Open => format!("{}..", span.from),
+            });
+            shown.collect()
+        };
+        for (events, expected) in [
+            (r#"{"introduced":"0"}"#, &["0.."][..]),
+            (
+                r#"{"introduced":"2.0.0"},{"fixed":"2.1.0"},{"fixed":"1.10.0"},{"introduced":"1.9.0"}"#,
+                &["1.9.0..1.10.0", "2.0.0..2.1.0"],
+            ),
+            (
+                r#"{"introduced":"4.4.2"},{"last_affected":"4.4.2"}"#,
+                &["4.4.2..=4.4.2"],
+            ),
+            (r#"{"fixed":"1.0.0"},{"limit":"2.0.0"}"#, &[]),
+        ] {
+            assert_eq!(spans(events), expected, "{events}");
+        }
+    }
+
+    #[tokio::test]
+    async fn a_server_that_leaves_out_the_day_has_the_fix() {
+        let server = Server::start().await;
+        let record = |id: &str, fixed: &str| {
+            format!(
+                r#"{{"id":"{id}","affected":[{{"package":{{"ecosystem":"Maven","name":"a:b"}},"ranges":[
+                    {{"type":"ECOSYSTEM","events":[{{"introduced":"9.0.0"}},{{"fixed":"{fixed}"}}]}},
+                    {{"type":"ECOSYSTEM","events":[{{"introduced":"10.0.0"}},{{"fixed":"10.0.14"}}]}}]}}]}}"#
+            )
+        };
+        let records = [
+            record("A", "9.4.51.v20230217"),
+            record("B", "9.4.52.v20230823"),
+        ];
+        let body = format!(r#"{{"vulns":[{}]}}"#, records.join(","));
+        server.answer("/osv/v1/query", 200, &body);
+        let jetty = Package::new("Maven", "a:b", "9.4.51");
+        let checked = sources(&server, None)
+            .osv
+            .look_up(std::slice::from_ref(&jetty))
+            .await;
+        let found: Vec<(&str, Option<&str>)> = checked.found[&jetty]
+            .iter()
+            .map(|advisory| (advisory.id.as_str(), advisory.fixed.as_deref()))
+            .collect();
+        assert_eq!(found, [("B", Some("9.4.52.v20230823"))]);
     }
 
     #[tokio::test]

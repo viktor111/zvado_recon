@@ -3,12 +3,14 @@
 
 use std::cmp::{Ordering, Reverse};
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
+use std::sync::Arc;
 
 use futures_util::future::join_all;
 use serde::Serialize;
 
 use crate::Sources;
 use crate::cve::CveId;
+use crate::fixes::{self, Fix, Search};
 use crate::host::Status;
 use crate::sources::kev::Entry;
 use crate::sources::osv::{Advisory, Package, Severity};
@@ -29,7 +31,7 @@ pub struct Wanted {
     pub name: String,
     pub version: String,
     /// Where it was found, if not at the target itself.
-    pub at: Vec<String>,
+    pub at: Vec<Arc<str>>,
     /// What it is called in OSV. Some comes in several packages.
     pub packages: Vec<Package>,
     /// Where to look for CVEs that OSV does not go back to.
@@ -56,7 +58,11 @@ pub enum Why {
     /// As `3` for what is `3.7.1`.
     NotExact,
     NotCovered,
-    /// From a repository or a registry of someone's own.
+    /// From a registry of someone's own, or a copy of the public one.
+    OtherRegistry,
+    /// The lockfile does not say from where.
+    Unstated,
+    /// From a repository, a file, or an address of its own.
     Elsewhere,
 }
 
@@ -66,7 +72,9 @@ impl Why {
             Why::NoVersion => "no version",
             Why::NotExact => "version not exact",
             Why::NotCovered => "no source covers it",
-            Why::Elsewhere => "not from the public registry",
+            Why::OtherRegistry => "from another registry",
+            Why::Unstated => "the lockfile does not say from where",
+            Why::Elsewhere => "not from a registry",
         }
     }
 }
@@ -84,6 +92,9 @@ pub struct Request {
     pub target: String,
     pub wanted: Vec<Wanted>,
     pub unchecked: Vec<Unchecked>,
+    /// Whether everything has to be checked, so that a run fails when
+    /// something was not.
+    pub needs_all: bool,
     pub error: Option<String>,
 }
 
@@ -95,7 +106,8 @@ pub struct Flaw {
     /// What else it is called.
     pub aliases: Vec<String>,
     pub status: Tier,
-    /// Whether it is in the KEV catalog. `None` when no source could say.
+    /// Whether it is in the KEV catalog, or malicious. `None` when no source
+    /// could say.
     pub exploited: Option<bool>,
     /// Whether the package itself is made to do harm.
     pub malicious: bool,
@@ -108,9 +120,18 @@ pub struct Flaw {
     /// The closest later version without it.
     pub fixed: Option<String>,
     pub summary: Option<String>,
+    /// Whether it is from a source that would say so if a later version had
+    /// it as well.
+    #[serde(skip)]
+    pub is_followed: bool,
 }
 
 impl Flaw {
+    /// Whether one of `names` is of this flaw.
+    fn goes_by(&self, names: &BTreeSet<String>) -> bool {
+        names.contains(&self.id) || self.aliases.iter().any(|alias| names.contains(alias))
+    }
+
     /// Orders by urgency, the most urgent first. Among those that are neither
     /// exploited nor likely to be, severity counts before the EPSS score:
     /// many advisories have no CVE, and so no score.
@@ -147,15 +168,57 @@ pub struct Component {
     pub name: String,
     pub version: String,
     #[serde(skip_serializing_if = "Vec::is_empty")]
-    pub at: Vec<String>,
-    /// The version without any of the flaws that have a fix.
+    pub at: Vec<Arc<str>>,
+    /// The version to go to: of the later ones that fix something, the
+    /// closest of those with the least known against them.
     pub fixed: Option<String>,
+    /// The IDs of what is known of that version all the same.
+    pub known_in_fixed: Vec<String>,
     /// The most urgent first.
     pub flaws: Vec<Flaw>,
     pub warnings: Vec<Warning>,
 }
 
 impl Component {
+    /// How many of the flaws are not in the version to go to.
+    pub fn fixes(&self) -> usize {
+        let is_fixed =
+            |flaw: &&Flaw| flaw.fixed.is_some() && !self.known_in_fixed.contains(&flaw.id);
+        match self.fixed {
+            Some(_) => self.flaws.iter().filter(is_fixed).count(),
+            None => 0,
+        }
+    }
+
+    /// How many flaws the version to go to has that are not in this one.
+    pub fn new_in_fixed(&self) -> usize {
+        let is_new = |id: &&String| self.flaws.iter().all(|flaw| flaw.id != **id);
+        self.known_in_fixed.iter().filter(is_new).count()
+    }
+
+    fn take(&mut self, fix: Fix) {
+        for flaw in &mut self.flaws {
+            let is_there = fix.known.iter().any(|names| flaw.goes_by(names));
+            if flaw.fixed.is_none() && flaw.is_followed && !is_there {
+                flaw.fixed = Some(fix.version.clone());
+            }
+        }
+        let id = |names: &BTreeSet<String>| {
+            let listed = self.flaws.iter().find(|flaw| flaw.goes_by(names));
+            let id = listed.map(|flaw| &flaw.id);
+            let id = id.or_else(|| best_known(names)).or_else(|| names.first());
+            id.cloned().unwrap_or_default()
+        };
+        self.known_in_fixed = fix.known.iter().map(id).collect();
+        self.known_in_fixed.sort();
+        self.fixed = Some(fix.version);
+        // It has to be better for something.
+        if self.fixes() == 0 {
+            self.fixed = None;
+            self.known_in_fixed.clear();
+        }
+    }
+
     fn status(&self) -> Option<Tier> {
         self.flaws.first().map(|flaw| flaw.status)
     }
@@ -171,6 +234,11 @@ pub struct Report {
     /// What there is something to say about, the most urgent first.
     pub components: Vec<Component>,
     pub unchecked: Vec<Unchecked>,
+    /// Whether what was not checked makes the run fail.
+    #[serde(skip)]
+    pub needs_all: bool,
+    /// What a source left open, so that there may be more to know.
+    pub missing: Vec<String>,
     pub notes: Vec<String>,
     pub error: Option<String>,
 }
@@ -186,10 +254,17 @@ impl Report {
         self.flaws().filter(|flaw| flaw.status == tier).count()
     }
 
+    /// Whether everything that has to be looked up was, as far as this is
+    /// not an error.
+    fn is_complete(&self) -> bool {
+        self.missing.is_empty() && (self.unchecked.is_empty() || !self.needs_all)
+    }
+
     /// Whether everything was looked up and showed nothing that `fail_on` is
     /// about. A warning is no failure.
     pub fn is_fine(&self, fail_on: FailOn) -> bool {
         self.error.is_none()
+            && self.is_complete()
             && self
                 .flaws()
                 .all(|flaw| !fail_on.is_met(flaw.status, flaw.exploited))
@@ -223,7 +298,7 @@ pub async fn look_up(sources: &Sources, requests: Vec<Request>) -> (Vec<Report>,
 
     let mut ids: BTreeSet<CveId> = listed.values().flatten().flatten().copied().collect();
     for advisory in checked.found.values().flatten() {
-        ids.extend(cves(&names(advisory)));
+        ids.extend(cves(advisory.names()));
     }
     let ids: Vec<CveId> = ids.into_iter().collect();
     let described: HashSet<CveId> = checked
@@ -231,7 +306,7 @@ pub async fn look_up(sources: &Sources, requests: Vec<Request>) -> (Vec<Report>,
         .values()
         .flatten()
         .filter(|advisory| advisory.severity.is_some())
-        .flat_map(|advisory| cves(&names(advisory)))
+        .flat_map(|advisory| cves(advisory.names()))
         .collect();
     let findings = sources.intel.look_up_except(&ids, &described).await;
     let vulns: HashMap<CveId, Vuln> = findings
@@ -240,7 +315,9 @@ pub async fn look_up(sources: &Sources, requests: Vec<Request>) -> (Vec<Report>,
         .map(|vuln| (vuln.id, vuln))
         .collect();
 
-    let reports = requests
+    // One for each component, in the same order.
+    let mut searches = Vec::new();
+    let mut reports: Vec<Report> = requests
         .into_iter()
         .map(|request| {
             let mut report = Report {
@@ -249,6 +326,8 @@ pub async fn look_up(sources: &Sources, requests: Vec<Request>) -> (Vec<Report>,
                 checked: Vec::new(),
                 components: Vec::new(),
                 unchecked: request.unchecked,
+                needs_all: request.needs_all,
+                missing: Vec::new(),
                 notes: Vec::new(),
                 error: request.error,
             };
@@ -270,20 +349,24 @@ pub async fn look_up(sources: &Sources, requests: Vec<Request>) -> (Vec<Report>,
                     let key = (old.product, version::core(&wanted.version).to_string());
                     match &listed[&key] {
                         Ok(ids) => extra = ids,
-                        Err(error) => report.notes.push(format!(
+                        Err(error) => report.missing.push(format!(
                             "{error}. For {title}, CVEs from before {LAST_OLD_YEAR} may be missing."
                         )),
                     }
                 }
-                let (flaws, warnings) = merge(answers.into_iter().flatten(), extra, &vulns);
+                let advisories = || answers.iter().copied().flatten();
+                let (flaws, warnings) = merge(advisories(), extra, &vulns);
                 report.checked.push(title);
                 if flaws.is_empty() && warnings.is_empty() {
                     continue;
                 }
                 is_unproven |= wanted.is_distributed && !flaws.is_empty();
-                let fixed = flaws.iter().filter_map(|flaw| flaw.fixed.as_ref());
+                // As it is called there, which can be less than it says.
+                let version = &wanted.packages[0].version;
+                searches.push(Search::new(&wanted.packages, version, advisories()));
                 report.components.push(Component {
-                    fixed: fixed.max_by(|a, b| version::compare(a, b)).cloned(),
+                    fixed: None,
+                    known_in_fixed: Vec::new(),
                     name: wanted.name,
                     version: wanted.version,
                     at: wanted.at,
@@ -298,10 +381,23 @@ pub async fn look_up(sources: &Sources, requests: Vec<Request>) -> (Vec<Report>,
             if is_unproven {
                 report.notes.push(UNPROVEN.into());
             }
-            finish(report)
+            report
         })
         .collect();
-    (reports, findings.notes)
+
+    let mut notes = findings.notes;
+    if let Some(error) = fixes::settle(&sources.osv, &mut searches).await {
+        notes.push(format!(
+            "{error}. A version that is named as a fix may have vulnerabilities of its own."
+        ));
+    }
+    let components = reports.iter_mut().flat_map(|report| &mut report.components);
+    for (component, search) in components.zip(&searches) {
+        if let Some(fix) = search.fix() {
+            component.take(fix);
+        }
+    }
+    (reports.into_iter().map(finish).collect(), notes)
 }
 
 /// Puts the components in order, and says what it all comes to.
@@ -324,53 +420,87 @@ fn finish(mut report: Report) -> Report {
         Some(Tier::Known | Tier::Unknown) => Status::Known,
         None if report.error.is_some() => Status::Error,
         None if report.checked.is_empty() => Status::NoData,
+        None if !report.is_complete() => Status::Incomplete,
         None => Status::Clear,
     };
     report
 }
 
-/// Everything an advisory is known as.
-fn names(advisory: &Advisory) -> BTreeSet<String> {
-    let mut names: BTreeSet<String> = advisory.aliases.iter().cloned().collect();
-    names.insert(advisory.id.clone());
+fn cves(names: impl IntoIterator<Item = impl AsRef<str>>) -> Vec<CveId> {
+    let names = names.into_iter();
     names
+        .filter_map(|name| name.as_ref().parse().ok())
+        .collect()
 }
 
-fn cves(names: &BTreeSet<String>) -> Vec<CveId> {
-    names.iter().filter_map(|name| name.parse().ok()).collect()
+/// The ID that most would know a vulnerability by.
+fn best_known(names: &BTreeSet<String>) -> Option<&String> {
+    let of = |start: &str| names.iter().find(|name| name.starts_with(start));
+    of("CVE-").or_else(|| of("GHSA-"))
+}
+
+/// The advisories on one vulnerability.
+pub struct Group<'a> {
+    /// Everything it is known as.
+    pub names: BTreeSet<String>,
+    pub advisories: Vec<&'a Advisory>,
 }
 
 /// Puts together what several bodies say of the same vulnerability, which
 /// they show by naming each other's IDs.
+pub fn group<'a>(advisories: impl Iterator<Item = &'a Advisory>) -> Vec<Group<'a>> {
+    /// The first of those that `index` belongs to, by way of others.
+    fn first(leads_to: &mut [usize], mut index: usize) -> usize {
+        while leads_to[index] != index {
+            leads_to[index] = leads_to[leads_to[index]];
+            index = leads_to[index];
+        }
+        index
+    }
+    let advisories: Vec<&Advisory> = advisories.collect();
+    let mut leads_to: Vec<usize> = (0..advisories.len()).collect();
+    let mut seen: HashMap<String, usize> = HashMap::new();
+    for (index, advisory) in advisories.iter().enumerate() {
+        for name in advisory.names() {
+            let other = *seen.entry(name).or_insert(index);
+            let (a, b) = (first(&mut leads_to, index), first(&mut leads_to, other));
+            leads_to[a.max(b)] = a.min(b);
+        }
+    }
+    let mut groups: BTreeMap<usize, Group> = BTreeMap::new();
+    for (index, advisory) in advisories.into_iter().enumerate() {
+        let group = groups
+            .entry(first(&mut leads_to, index))
+            .or_insert_with(|| Group {
+                names: BTreeSet::new(),
+                advisories: Vec::new(),
+            });
+        group.names.extend(advisory.names());
+        group.advisories.push(advisory);
+    }
+    groups.into_values().collect()
+}
+
+/// What `advisories` come to, along with the CVEs in `extra`.
 fn merge<'a>(
     advisories: impl Iterator<Item = &'a Advisory>,
     extra: &[CveId],
     vulns: &HashMap<CveId, Vuln>,
 ) -> (Vec<Flaw>, Vec<Warning>) {
-    let mut groups: Vec<(BTreeSet<String>, Vec<&Advisory>)> = Vec::new();
-    for advisory in advisories {
-        let mut group = (names(advisory), vec![advisory]);
-        // It may be what ties together groups that had nothing in common.
-        groups.retain_mut(|(names, advisories)| {
-            let is_same = !names.is_disjoint(&group.0);
-            if is_same {
-                group.0.append(names);
-                group.1.append(advisories);
-            }
-            !is_same
-        });
-        groups.push(group);
-    }
-    for id in extra {
-        let name = id.to_string();
-        if !groups.iter().any(|(names, _)| names.contains(&name)) {
-            groups.push((BTreeSet::from([name]), Vec::new()));
-        }
-    }
+    let mut groups = group(advisories);
+    let known: HashSet<String> = groups
+        .iter()
+        .flat_map(|group| group.names.iter().cloned())
+        .collect();
+    let extra = extra.iter().map(CveId::to_string);
+    groups.extend(extra.filter(|id| !known.contains(id)).map(|id| Group {
+        names: BTreeSet::from([id]),
+        advisories: Vec::new(),
+    }));
 
     let mut flaws = Vec::new();
     let mut warnings = Vec::new();
-    for (names, advisories) in groups {
+    for Group { names, advisories } in groups {
         match advisories
             .iter()
             .find(|advisory| advisory.informational.is_some())
@@ -402,14 +532,12 @@ fn flaw(
         .iter()
         .filter_map(|id| vulns.get(id))
         .min_by(|a, b| a.by_urgency(b));
-    let is_malicious = names.iter().any(|name| name.starts_with("MAL-"));
+    let is_malicious = advisories.iter().any(|advisory| advisory.is_malicious());
     let id = match vuln {
         Some(vuln) => vuln.id.to_string(),
         None => {
-            // GitHub's are the best known.
-            let known = names.iter().find(|name| name.starts_with("GHSA-"));
             let own = advisories.first().map(|advisory| &advisory.id);
-            known.or(own).cloned().unwrap_or_default()
+            best_known(&names).or(own).cloned().unwrap_or_default()
         }
     };
     names.remove(&id);
@@ -434,8 +562,12 @@ fn flaw(
             Some(Tier::Unknown) | None => Tier::Known,
             Some(status) => status,
         },
-        // The catalog has nothing but CVEs.
-        exploited: vuln.map_or(Some(is_malicious), |vuln| vuln.exploited),
+        exploited: match vuln {
+            _ if is_malicious => Some(true),
+            Some(vuln) => vuln.exploited,
+            // The catalog has nothing but CVEs.
+            None => Some(false),
+        },
         malicious: is_malicious,
         kev: vuln.and_then(|vuln| vuln.kev.clone()),
         epss: vuln.and_then(|vuln| vuln.epss),
@@ -448,6 +580,7 @@ fn flaw(
         fixed: fixed.max_by(|a, b| version::compare(a, b)).cloned(),
         summary: first(|advisory| &advisory.summary)
             .or_else(|| vuln.and_then(|vuln| vuln.summary.clone())),
+        is_followed: !advisories.is_empty(),
     }
 }
 
@@ -506,10 +639,10 @@ mod tests {
         ];
         let (flaws, _) = merge(advisories.iter(), &[], &HashMap::new());
         assert_eq!(flaws.len(), 2);
-        assert_eq!(flaws[0].id, "GHSA-1");
+        assert_eq!(flaws[0].id, "CVE-2020-0001");
         assert_eq!(
             flaws[0].aliases,
-            ["CVE-2020-0001", "GHSA-3", "PYSEC-3", "RUSTSEC-1"]
+            ["GHSA-1", "GHSA-3", "PYSEC-3", "RUSTSEC-1"]
         );
         assert_eq!(flaws[0].fixed.as_deref(), Some("1.10.0"));
         assert_eq!(flaws[1].id, "GHSA-2");
@@ -597,6 +730,16 @@ mod tests {
         assert_eq!(report.status, Status::Exploited);
         assert!(report.components[0].flaws[0].malicious);
         assert!(!report.is_fine(FailOn::Exploited));
+
+        // Whatever is known of a CVE that it was given.
+        let record = r#"{"vulns":[{"id":"MAL-2025-1","aliases":["CVE-2025-0001"]}]}"#;
+        server.replace("/osv/v1/query", 200, record);
+        server.kev(&["CVE-1999-0001"]);
+        server.epss(&[("CVE-2025-0001", "0.001")]);
+        let (report, _) = one(&server, vec![wanted("thing", "1.0.0")]).await;
+        let flaw = &report.components[0].flaws[0];
+        assert_eq!(flaw.id, "CVE-2025-0001");
+        assert_eq!((flaw.status, flaw.exploited), (Tier::Exploited, Some(true)));
     }
 
     #[tokio::test]
@@ -665,7 +808,46 @@ mod tests {
         server.replace("/cvedb/cves", 403, "");
         let (report, _) = one(&server, vec![wanted]).await;
         assert_eq!(report.flaws().count(), 1);
-        assert!(report.notes[0].contains("CVEs from before 2020 may be missing"));
+        assert!(report.missing[0].contains("CVEs from before 2020 may be missing"));
+    }
+
+    #[tokio::test]
+    async fn a_report_with_something_missing_is_not_clear() {
+        let server = Server::start().await;
+        server.answer("/osv/v1/query", 200, "{}");
+        server.answer("/cvedb/cves", 403, "");
+        let old = Old {
+            product: "a:b",
+            from: 2014,
+        };
+        let wanted = Wanted {
+            old: Some(old),
+            ..wanted("thing", "1.0.0")
+        };
+        let (report, _) = one(&server, vec![wanted]).await;
+        assert_eq!(report.error, None);
+        assert_eq!(report.status, Status::Incomplete);
+        assert!(!report.is_fine(FailOn::Exploited));
+    }
+
+    #[tokio::test]
+    async fn what_was_not_checked_counts_where_all_has_to_be() {
+        let server = Server::start().await;
+        server.answer("/osv/v1/query", 200, "{}");
+        for (needs_all, status) in [(true, Status::Incomplete), (false, Status::Clear)] {
+            let request = Request {
+                unchecked: vec![Unchecked {
+                    why: Why::Elsewhere,
+                    name: "forked".into(),
+                    version: None,
+                }],
+                needs_all,
+                ..request(vec![wanted("thing", "1.0.0")])
+            };
+            let (reports, _) = look_up(&sources(&server, None), vec![request]).await;
+            assert_eq!(reports[0].status, status);
+            assert_eq!(reports[0].is_fine(FailOn::Any), !needs_all);
+        }
     }
 
     #[tokio::test]

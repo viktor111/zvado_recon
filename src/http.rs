@@ -10,10 +10,17 @@ use reqwest::{Client, Response, StatusCode, redirect};
 use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
 use tokio::sync::Semaphore;
+use url::Url;
 
-/// Largest answer that is read, in bytes. The largest there is, the KEV
-/// catalog, has 2 MiB.
-const MAX_BODY: usize = 32 * 1024 * 1024;
+pub const MIB: usize = 1024 * 1024;
+
+/// Largest answer that is read, in bytes, from a source that has only short
+/// ones. A few KiB can unpack to a thousand times as much, and take ten times
+/// that again once it is read.
+const MAX_BODY: usize = MIB;
+
+/// Most times that a source may send a request on to another address.
+const MAX_REDIRECTS: usize = 3;
 
 /// Failures in a row after which a source is not asked again in this run.
 /// Without this, a source that is down would cost its timeout for every
@@ -52,7 +59,19 @@ pub struct Settings {
 pub fn client() -> reqwest::Result<Client> {
     Client::builder()
         .user_agent(concat!("zrecon/", env!("CARGO_PKG_VERSION")))
-        .redirect(redirect::Policy::limited(3))
+        .redirect(redirect::Policy::custom(|attempt| {
+            // To the same place only. Otherwise a source that was broken into
+            // could have requests made to whatever this machine can reach.
+            let place = |url: &Url| {
+                let host = url.host_str().map(str::to_string);
+                (url.scheme().to_string(), host, url.port_or_known_default())
+            };
+            let is_same = attempt.previous().first().map(place) == Some(place(attempt.url()));
+            match is_same && attempt.previous().len() <= MAX_REDIRECTS {
+                true => attempt.follow(),
+                false => attempt.stop(),
+            }
+        }))
         .build()
 }
 
@@ -64,6 +83,8 @@ pub struct Api {
     settings: Settings,
     /// Whether a request that got no answer in time is worth making again.
     is_patient: bool,
+    /// Largest answer that is read, in bytes.
+    max_body: usize,
     permits: Semaphore,
     failures: AtomicUsize,
 }
@@ -84,12 +105,16 @@ enum Failure {
     Passing(String, Option<Duration>),
 }
 
-/// How the Shodan APIs say that they know nothing of what was asked about.
+/// How the Shodan APIs say that they have nothing at an address, for whatever
+/// reason.
 #[derive(Deserialize)]
 struct Nothing {
-    #[serde(rename = "detail")]
-    _detail: String,
+    detail: String,
 }
+
+/// The reason when it is that they know nothing of what was asked about. They
+/// give another when there is no such question to ask.
+const NOTHING_KNOWN: &str = "No information available";
 
 impl Api {
     /// A source that is sent at most `at_once` requests at the same time.
@@ -99,6 +124,7 @@ impl Api {
             client,
             settings,
             is_patient: settings.timeout < LONG,
+            max_body: MAX_BODY,
             permits: Semaphore::new(at_once),
             failures: AtomicUsize::new(0),
         }
@@ -111,6 +137,16 @@ impl Api {
             is_patient: false,
             ..self
         }
+    }
+
+    /// Reads answers of up to so many bytes.
+    pub fn up_to(self, max_body: usize) -> Self {
+        Api { max_body, ..self }
+    }
+
+    /// Time allowed for one request.
+    pub fn timeout(&self) -> Duration {
+        self.settings.timeout
     }
 
     /// The JSON at `url`, or `None` when the source says that it has nothing
@@ -214,7 +250,7 @@ impl Api {
             .await
             .map_err(|error| self.broken(&error))?
         {
-            if body.len() + chunk.len() > MAX_BODY {
+            if body.len() + chunk.len() > self.max_body {
                 return Err(Failure::Final("answered with more than is read".into()));
             }
             body.extend_from_slice(&chunk);
@@ -224,8 +260,8 @@ impl Api {
             // Knowing nothing and not being there look alike but for the
             // body, and only the first is an answer.
             return match serde_json::from_slice::<Nothing>(&body) {
-                Ok(_) => Ok(None),
-                Err(_) => Err(Failure::Final(answered())),
+                Ok(nothing) if nothing.detail == NOTHING_KNOWN => Ok(None),
+                _ => Err(Failure::Final(answered())),
             };
         }
         match serde_json::from_slice(&body) {
@@ -318,9 +354,49 @@ mod tests {
         let server = Server::start().await;
         server.answer("/a", 404, r#"{"detail":"No information available"}"#);
         server.answer("/b", 404, "<html>Not Found</html>");
+        // What Shodan says of an address that it has no service at.
+        server.answer("/c", 404, r#"{"detail":"Not Found"}"#);
         assert_eq!(get(&server, "/a").await, Ok(None));
-        let error = get(&server, "/b").await.unwrap_err();
-        assert_eq!(error, "Test answered 404 Not Found");
+        for path in ["/b", "/c"] {
+            let error = get(&server, path).await.unwrap_err();
+            assert_eq!(error, "Test answered 404 Not Found");
+        }
+    }
+
+    #[tokio::test]
+    async fn redirects_are_followed_within_a_source_only() {
+        let (server, other) = (Server::start().await, Server::start().await);
+        for (from, to) in [("/near", server.url("/a")), ("/far", other.url("/a"))] {
+            server.answer_with(from, 307, &format!("location: {to}\r\n"), "");
+        }
+        server.answer_with("/round", 307, "location: /round\r\n", "");
+        server.answer("/a", 200, "1");
+        other.answer("/a", 200, "2");
+        assert_eq!(get(&server, "/near").await, Ok(Some(Value::from(1))));
+        for path in ["/far", "/round"] {
+            let error = get(&server, path).await.unwrap_err();
+            assert!(error.contains("answered 307"), "{error}");
+        }
+        let question = Value::from("secret");
+        let far = server.url("/far");
+        assert!(
+            api(settings())
+                .post::<Value>(&far, &question)
+                .await
+                .is_err()
+        );
+        assert_eq!(other.asked_in_all(), 0);
+        assert_eq!(server.asked("/round"), MAX_REDIRECTS + 1);
+    }
+
+    #[tokio::test]
+    async fn an_answer_is_read_up_to_a_size() {
+        let server = Server::start().await;
+        server.answer("/a", 200, &format!("\"{}\"", "x".repeat(MAX_BODY)));
+        let error = get(&server, "/a").await.unwrap_err();
+        assert!(error.contains("more than is read"), "{error}");
+        let api = api(settings()).up_to(2 * MAX_BODY);
+        assert!(api.get::<Value>(&server.url("/a")).await.is_ok());
     }
 
     #[tokio::test]

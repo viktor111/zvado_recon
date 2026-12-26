@@ -2,12 +2,17 @@
 //! is called where vulnerabilities are listed.
 
 use std::collections::BTreeMap;
+use std::sync::Arc;
 
 use serde::Deserialize;
 
 use crate::components::{Old, Request, Unchecked, Wanted, Why};
 use crate::sources::osv::Package;
+use crate::text::truncate;
 use crate::version;
+
+/// Longest address of an API that is shown, in columns.
+const MAX_URL: usize = 2000;
 
 /// A technology that `zss` can tell the version of.
 struct Known {
@@ -92,6 +97,11 @@ const KNOWN: &[Known] = &[
             &[
                 ("Maven", "org.eclipse.jetty:jetty-server"),
                 ("Maven", "org.eclipse.jetty:jetty-http"),
+                ("Maven", "org.eclipse.jetty.http2:http2-server"),
+                ("Maven", "org.eclipse.jetty.http2:http2-common"),
+                // What they are called since version 12.
+                ("Maven", "org.eclipse.jetty.http2:jetty-http2-server"),
+                ("Maven", "org.eclipse.jetty.http2:jetty-http2-common"),
             ],
         )
     },
@@ -108,7 +118,14 @@ const KNOWN: &[Known] = &[
     package("Drupal", &[("Packagist", "drupal/core")]),
     package("Ghost", &[("npm", "ghost")]),
     package("React", &[("npm", "react"), ("npm", "react-dom")]),
-    package("Angular", &[("npm", "@angular/core")]),
+    package(
+        "Angular",
+        &[
+            ("npm", "@angular/core"),
+            ("npm", "@angular/common"),
+            ("npm", "@angular/compiler"),
+        ],
+    ),
     package("AngularJS", &[("npm", "angular")]),
     package("Vue.js", &[("npm", "vue")]),
     package("Svelte", &[("npm", "svelte")]),
@@ -166,19 +183,21 @@ pub fn read(json: &str) -> Result<Vec<Request>, String> {
 
 fn request(scan: Scan) -> Request {
     // The same software on the site and on its API is looked at once.
-    let mut found: BTreeMap<(String, Option<String>), Vec<String>> = BTreeMap::new();
+    let mut found: BTreeMap<(String, Option<String>), Vec<Arc<str>>> = BTreeMap::new();
     for technology in scan.technologies {
         // What is on the site itself needs no place.
         found.insert((technology.name, technology.version), Vec::new());
     }
     for api in scan.apis.unwrap_or_default() {
+        // One for all that is there, as there can be thousands.
+        let url: Arc<str> = truncate(&api.url, MAX_URL).into();
         for technology in api.technologies {
             let key = (technology.name, technology.version);
             match found.get_mut(&key) {
                 Some(places) if places.is_empty() => {}
-                Some(places) => places.push(api.url.clone()),
+                Some(places) => places.push(url.clone()),
                 None => {
-                    found.insert(key, vec![api.url.clone()]);
+                    found.insert(key, vec![url.clone()]);
                 }
             }
         }
@@ -201,7 +220,7 @@ fn request(scan: Scan) -> Request {
     request
 }
 
-fn wanted(name: &str, version: Option<&str>, at: Vec<String>) -> Result<Wanted, Why> {
+fn wanted(name: &str, version: Option<&str>, at: Vec<Arc<str>>) -> Result<Wanted, Why> {
     let version = version.ok_or(Why::NoVersion)?;
     let known = KNOWN
         .iter()
@@ -301,12 +320,12 @@ mod tests {
                 {"name":"nginx","version":"1.18.0"},{"name":"PHP","version":"8.1.0"}]}],"error":null},
             {"target":"down.test","technologies":[],"apis":null,"error":"timed out"}]"#;
         let requests = read(scan).unwrap();
-        let found: Vec<(&str, &[String])> = requests[0]
+        let found: Vec<(&str, &[Arc<str>])> = requests[0]
             .wanted
             .iter()
             .map(|wanted| (wanted.name.as_str(), &wanted.at[..]))
             .collect();
-        let api = ["https://api.site.test/".to_string()];
+        let api = [Arc::from("https://api.site.test/")];
         assert_eq!(found, [("PHP", &api[..]), ("nginx", &[])]);
         assert_eq!(requests[0].unchecked[0].name, "React");
         assert!(requests[1].error.as_ref().unwrap().ends_with("timed out"));

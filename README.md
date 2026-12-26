@@ -70,7 +70,9 @@ zrecon cve -f report.txt -o json            # for scripts
 |---|---|---|
 | `-f, --file <PATH>` | | Read more targets or CVEs from a file; `-` reads stdin |
 | `--all-addresses` | | `ip` only: look up all addresses of a name (at most 16), and not only the first |
-| `--limit <N>` | 500 | `domain` only: most names to check for each domain, those with the newest certificates first |
+| `--limit <N>` | 500 | `domain` only: most names to check for each domain, those with the newest certificates first, and most addresses to look up |
+| `--allow-unchecked` | | `deps` only: do not fail for packages that were not looked up, such as private ones |
+| `--assume-public` | | `deps` only: look up packages from other registries as if they were from the public one, which tells OSV their names |
 | `-d, --diff` | | Show only what changed since the last run with this option (see [Changes](#changes)) |
 | `--fail-on <WHAT>` | `any` for `deps`, else `exploited` | What makes the exit code 1: `exploited`, `high-epss` or `any` |
 | `-a, --all` | | Show everything on the cards, and not only the most urgent |
@@ -116,7 +118,10 @@ A card for each address with exploited CVEs or a high EPSS score follows.
   covered by a wildcard, or has no certificate, does not show up.
 - crt.sh is often overloaded. When it fails, Cert Spotter is asked, which knows
   only names with a certificate that is still valid, and answers about 10 such
-  requests per hour without an account. A note says when this happened.
+  requests per hour without an account. A note says when this happened, and the
+  next run tries crt.sh again.
+- At most 16 addresses of a name are looked up, so that a domain with thousands
+  does not use up your requests. A note says what was left out.
 
 ## Software of a site
 
@@ -126,13 +131,10 @@ up each version that it found:
 ```
 $ zss example.com -o json | zrecon stack -
 ╭─ example.com ────────────────────────────────────────────────── 2 EXPLOITED ─╮
-│ Checked   nginx 1.18.0, jQuery 1.9.0                                         │
-│ Unchecked React (no version), IIS 10.0 (no source covers it)                 │
-│                                                                              │
 │ Checked   jQuery 1.9.0, nginx 1.18.0                                         │
-│ Unchecked React (no version), IIS 10.0 (no source covers it)                 │
+│ Unchecked 2: React (no version), IIS 10.0 (no source covers it)              │
 │                                                                              │
-│           nginx 1.18.0  30 known, fixed in 1.30.9                            │
+│           nginx 1.18.0  30 known, fixed in 1.30.9, which has 1 of its own    │
 │ Fix now   CVE-2023-44487   EPSS 99.9%  high      KEV 2023-10-10  The HTTP/2… │
 │ Next      CVE-2026-123007  EPSS 90.6%  critical  NGINX ngx_http_v2_module v… │
 │           CVE-2026-42945   EPSS 69.8%  critical  NGINX ngx_http_rewrite_mod… │
@@ -144,12 +146,22 @@ $ zss example.com -o json | zrecon stack -
 │ Fix now   CVE-2020-11023  EPSS 84.9%  moderate  KEV 2025-01-23  Potential X… │
 │ Next      CVE-2019-11358  EPSS 86.8%  moderate  XSS in jQuery as used in Dr… │
 │           CVE-2015-9251   EPSS 29.7%  moderate  Cross-Site Scripting (XSS) … │
+│                                                                              │
+│ Note      This goes by version numbers. Distributions fix vulnerabilities    │
+│           without changing the number, so one that is listed may be fixed    │
+│           already.                                                           │
 ╰──────────────────────────────────────────────────────────────────────────────╯
 ```
 
-- **Fixed in** is the version that is rid of everything that has a fix.
+- **Fixed in** is the version to go to: of the later ones that fix something,
+  the closest of those with the least known against them. Each is looked up
+  before it is named. If there is none without any, the card says how many it
+  fixes and how many it has of its own, and `-o json` lists them as
+  `known_in_fixed`.
 - **Unchecked** names what could not be looked up, and why: `zss` found no
   version, or only a part of it, or no source has that software.
+- **Missing** says what a source left open by not answering. A site with
+  nothing known is then `partly checked`, and the exit code is 1.
 - A flaw without a CVE goes by the ID of its advisory and has no EPSS score.
   Those that are neither exploited nor likely to be are therefore ranked by
   severity first.
@@ -181,19 +193,31 @@ $ zrecon deps
   `node_modules`, `target` and `vendor`. Lockfiles of other kinds are named in
   a note.
 - Only packages from crates.io and the npm registry are looked up. The names of
-  those from elsewhere stay on your machine. NuGet's lockfile does not say
-  where a package is from, so all of them are looked up.
+  those from elsewhere stay on your machine, and are listed as **Unchecked**.
+  NuGet's lockfile does not say where a package is from, so all of them are
+  looked up.
+- npm lockfiles do not always say where a package is from either. One without
+  an address is looked up only if the others show that it is public: some of
+  its scope (`@scope/`) are from the public registry, or it has no scope and
+  all registries in the file are public.
+- npm installs what is at the address in the lockfile, whatever version the
+  lockfile states next to it. If the two differ, both are looked up.
+- A package that was not looked up makes the exit code 1, since nobody can say
+  that it is fine. `--allow-unchecked` accepts that, for projects with packages
+  of their own. If they are all public, but come through a mirror or have no
+  addresses at all, `--assume-public` looks them up as well, which tells OSV
+  their names.
 - **Warnings** are about packages that nobody maintains, or whose API is
   unsound. They do not change the exit code.
 - A package that is itself malicious counts as exploited.
 - A lockfile also names what is only used for development, or on another
   system. What is listed need not be a part of what you ship.
 
-As a check in CI, any known vulnerability fails the run. `--fail-on exploited`
-is less strict:
+As a check in CI, any known vulnerability fails the run, and so does a package
+that was not checked. This is less strict:
 
 ```
-zrecon deps --fail-on exploited
+zrecon deps --fail-on exploited --allow-unchecked
 ```
 
 ## Changes
@@ -228,7 +252,13 @@ zrecon domain example.com --diff > changes.txt || mail -s "example.com changed" 
 - When a source fails, what it would have said counts as unknown, not as gone.
   The run exits with 1, and the next one compares with the last answer.
 - Names that once led somewhere are checked at every run, even if they are in
-  no certificate log any more.
+  no certificate log any more. When the DNS stops answering about one, the run
+  exits with 1.
+- A vulnerability that gets a CVE later, or another one, is still the same.
+- A package that is not looked up is shown when it is new.
+- When an address is looked up for the first time because of `--all-addresses`
+  or a higher `--limit`, it is not new. Only its CVEs that are exploited or
+  likely to be are shown, as no run has shown them before.
 - An address that a target used to have is remembered for 30 days, so that
   names that take turns between addresses do not look new every time. The
   addresses of CDNs do not count for a domain.
@@ -255,7 +285,7 @@ while, so a note names them.
 | Code | Meaning |
 |---|---|
 | 0 | Nothing was found that `--fail-on` is about: by default, a CVE that is exploited, and for `deps` any vulnerability |
-| 1 | Something was, or a target could not be looked up, or no source could say whether a CVE is exploited |
+| 1 | Something was, or something could not be looked up, or no source could say whether a CVE is exploited |
 | 2 | Usage error, or the results could not be written |
 
 With `--diff`, a target that was looked up before counts as fine when nothing

@@ -64,7 +64,11 @@ pub struct CertLogs {
     crtsh_base: String,
     certspotter: Api,
     certspotter_base: String,
+    /// Answers that leave nothing to be desired.
     cache: Cache<Logged>,
+    /// What Cert Spotter had where crt.sh failed. crt.sh is asked again at
+    /// the next run, but not Cert Spotter, which would soon refuse.
+    makeshift: Cache<Logged>,
 }
 
 impl CertLogs {
@@ -75,6 +79,7 @@ impl CertLogs {
             certspotter: certspotter.0,
             certspotter_base: certspotter.1.to_string(),
             cache: Cache::open(cache_dir, "certlogs", DAILY),
+            makeshift: Cache::open(cache_dir, "certspotter", DAILY),
         }
     }
 
@@ -83,25 +88,44 @@ impl CertLogs {
             return Ok(logged);
         }
         let from_crtsh = self.ask_crtsh(domain).await;
-        let logged = match from_crtsh {
-            Ok(logged) if !logged.names.is_empty() => logged,
-            // When it has too much to do, crt.sh is known to find nothing
-            // rather than to fail, so finding nothing is checked as well.
-            other => match (self.ask_certspotter(domain).await, other) {
-                (Ok(logged), Err(error)) => Logged {
-                    incomplete: Some(match logged.incomplete {
-                        Some(reason) => format!("{error}, and {reason}"),
-                        None => format!("{error}, and Cert Spotter has no expired certificates"),
-                    }),
-                    ..logged
-                },
-                (Ok(logged), Ok(_)) => logged,
-                (Err(_), Ok(empty)) => empty,
-                (Err(second), Err(first)) => return Err(format!("{first}, and {second}")),
-            },
+        // When it has too much to do, crt.sh is known to find nothing rather
+        // than to fail, so finding nothing is checked as well.
+        let (empty, doubt) = match from_crtsh {
+            Ok(logged) if !logged.names.is_empty() => {
+                self.cache.put(domain, logged.clone());
+                return Ok(logged);
+            }
+            Ok(empty) => (Some(empty), "crt.sh found nothing".to_string()),
+            Err(error) => (None, error),
         };
-        self.cache.put(domain, logged.clone());
-        Ok(logged)
+        let second = match self.makeshift.get(domain) {
+            Some(logged) => Ok(logged),
+            None => self.ask_certspotter(domain).await,
+        };
+        match (second, empty) {
+            (Ok(logged), Some(empty)) if logged.names.is_empty() && logged.incomplete.is_none() => {
+                self.cache.put(domain, empty.clone());
+                Ok(empty)
+            }
+            (Ok(logged), _) => {
+                if logged.incomplete.is_none() {
+                    self.makeshift.put(domain, logged.clone());
+                }
+                let reason = logged.incomplete.as_deref();
+                let reason = reason.unwrap_or("Cert Spotter has no expired certificates");
+                Ok(Logged {
+                    incomplete: Some(format!("{doubt}, and {reason}")),
+                    ..logged
+                })
+            }
+            (Err(error), Some(empty)) => Ok(Logged {
+                incomplete: Some(format!(
+                    "{doubt}, which it also does when it has too much to do, and {error}"
+                )),
+                ..empty
+            }),
+            (Err(error), None) => Err(format!("{doubt}, and {error}")),
+        }
     }
 
     async fn ask_crtsh(&self, domain: &str) -> Result<Logged, String> {
@@ -165,7 +189,8 @@ impl CertLogs {
     }
 
     pub fn save(&self) -> std::io::Result<()> {
-        self.cache.save()
+        self.cache.save()?;
+        self.makeshift.save()
     }
 }
 
@@ -215,7 +240,7 @@ fn host_name(name: &str, domain: &str) -> Option<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::testing::{Server, sources};
+    use crate::testing::{Server, TempDir, sources};
 
     const CRTSH: &str = r#"[
         {"name_value":"site.test\nwww.site.test","not_before":"2024-01-01T00:00:00","not_after":"2024-04-01T00:00:00"},
@@ -272,9 +297,7 @@ mod tests {
 
     #[tokio::test]
     async fn cert_spotter_steps_in_when_crtsh_fails_or_finds_nothing() {
-        for (status, body, incomplete) in
-            [(502, "", true), (404, "<html>", true), (200, "[]", false)]
-        {
+        for (status, body) in [(502, ""), (404, "<html>"), (200, "[]")] {
             let server = Server::start().await;
             server.answer("/crtsh/json", status, body);
             server.answer("/certspotter/v1/issuances", 200, SPOTTER);
@@ -282,8 +305,56 @@ mod tests {
             let logged = logged.unwrap();
             assert_eq!(logged.source, "Cert Spotter");
             assert_eq!(names(&logged), ["api.site.test"]);
-            assert_eq!(logged.incomplete.is_some(), incomplete, "{status}");
+            let reason = logged.incomplete.unwrap();
+            assert!(reason.ends_with("has no expired certificates"), "{reason}");
         }
+    }
+
+    #[tokio::test]
+    async fn finding_nothing_counts_only_when_both_find_nothing() {
+        let server = Server::start().await;
+        let dir = TempDir::new();
+        server.answer("/crtsh/json", 200, "[]");
+        server.answer("/certspotter/v1/issuances", 403, "");
+        let names = async || {
+            let certlogs = sources(&server, Some(dir.path())).certlogs;
+            let logged = certlogs.names("site.test").await.unwrap();
+            certlogs.save().unwrap();
+            assert!(logged.names.is_empty() && logged.source == "crt.sh");
+            logged.incomplete
+        };
+        let reason = names().await.unwrap();
+        assert!(reason.starts_with("crt.sh found nothing"), "{reason}");
+        assert!(reason.ends_with("Cert Spotter answered 403 Forbidden"));
+
+        server.replace("/certspotter/v1/issuances", 200, "[]");
+        for _ in 0..2 {
+            assert_eq!(names().await, None);
+        }
+        assert_eq!(server.asked("/crtsh/json"), 2);
+    }
+
+    #[tokio::test]
+    async fn a_makeshift_answer_does_until_crtsh_is_back() {
+        let server = Server::start().await;
+        let dir = TempDir::new();
+        server.answer("/crtsh/json", 403, "");
+        server.answer("/certspotter/v1/issuances", 200, SPOTTER);
+        let source = async || {
+            let certlogs = sources(&server, Some(dir.path())).certlogs;
+            let logged = certlogs.names("site.test").await.unwrap();
+            certlogs.save().unwrap();
+            (logged.source, logged.incomplete.is_some())
+        };
+        for _ in 0..2 {
+            assert_eq!(source().await, ("Cert Spotter".into(), true));
+        }
+        assert_eq!(server.asked("/certspotter/v1/issuances"), 1);
+        server.replace("/crtsh/json", 200, CRTSH);
+        for _ in 0..2 {
+            assert_eq!(source().await, ("crt.sh".into(), false));
+        }
+        assert_eq!(server.asked("/crtsh/json"), 3);
     }
 
     #[tokio::test]

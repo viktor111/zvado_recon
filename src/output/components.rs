@@ -6,7 +6,8 @@ use super::{
 };
 use crate::components::{Component, Flaw, Report, Unchecked};
 use crate::host::Status;
-use crate::text::{clean, truncate};
+use crate::text::{clean, truncate, width};
+use crate::version::is_prerelease;
 use crate::vuln::{Tier, count};
 
 /// Flaws of one component that are listed before the rest are summarised.
@@ -14,6 +15,9 @@ const MAX_FLAWS: usize = 5;
 
 /// Components that are listed before the rest are summarised.
 const MAX_COMPONENTS: usize = 10;
+
+/// Lines given to what was not looked up.
+const MAX_UNCHECKED: usize = 3;
 
 /// Most names of what was looked up that are listed and not only counted.
 const MAX_CHECKED: usize = 12;
@@ -41,6 +45,7 @@ pub fn component_cards(reports: &[Report], style: Style) -> String {
 fn label(status: Status) -> &'static str {
     match status {
         Status::Clear => "nothing known",
+        Status::Incomplete => "partly checked",
         Status::NoData => "not checked",
         Status::Known => "vulnerable",
         other => other.label(),
@@ -77,8 +82,26 @@ fn rows(report: &Report, style: Style) -> Vec<Row> {
         rows.extend(wrapped("Checked", &checked, room, MAX_LINES, Paint::Plain));
     }
     if !report.unchecked.is_empty() {
-        let unchecked = unchecked(&report.unchecked);
-        rows.extend(wrapped("Unchecked", &unchecked, room, 3, Paint::Dim));
+        let mut unchecked = unchecked(&report.unchecked);
+        if report.unchecked.len() > 1 {
+            unchecked = format!("{}: {unchecked}", report.unchecked.len());
+        }
+        let (most, paint) = match (style.all, report.needs_all) {
+            (true, true) => (usize::MAX, Paint::Yellow),
+            (true, false) => (usize::MAX, Paint::Dim),
+            (false, true) => (MAX_UNCHECKED, Paint::Yellow),
+            (false, false) => (MAX_UNCHECKED, Paint::Dim),
+        };
+        let lines = wrapped("Unchecked", &unchecked, room, usize::MAX, paint);
+        let shown = shown(lines.len(), most, style);
+        let is_cut = lines.len() > shown;
+        rows.extend(lines.into_iter().take(shown));
+        if is_cut {
+            rows.push(row("", vec![dim("… (--all)")]));
+        }
+    }
+    for missing in &report.missing {
+        rows.extend(wrapped("Missing", missing, room, MAX_LINES, Paint::Yellow));
     }
 
     let shown = shown(report.components.len(), MAX_COMPONENTS, style);
@@ -145,18 +168,31 @@ fn component_rows(component: &Component, style: Style) -> Vec<Row> {
         about.push(format!("{} known", component.flaws.len()));
     }
     if let Some(fixed) = &component.fixed {
-        let have = component.flaws.iter().filter(|flaw| flaw.fixed.is_some());
-        let fixes = match have.count() {
+        let mut fixes = match component.fixes() {
             all if all == component.flaws.len() => format!("fixed in {fixed}"),
             some => format!("{some} of them fixed in {fixed}"),
         };
+        if is_prerelease(fixed) && !is_prerelease(&component.version) {
+            fixes.push_str(" (a prerelease)");
+        }
         about.push(fixes);
+        match component.new_in_fixed() {
+            0 => {}
+            new => about.push(format!("which has {new} of its own")),
+        }
     }
     let about = match about.is_empty() {
         true => String::new(),
         false => format!("  {}", about.join(", ")),
     };
-    rows.push(row("", vec![span(&title, Paint::Bold), dim(&about)]));
+    // What there is to say of the version to go to is not to be cut off.
+    match width(&clean(&title)) + width(&clean(&about)) <= room {
+        true => rows.push(row("", vec![span(&title, Paint::Bold), dim(&about)])),
+        false => {
+            rows.push(row("", vec![span(&title, Paint::Bold)]));
+            rows.extend(wrapped("", about.trim(), room, MAX_LINES, Paint::Dim));
+        }
+    }
     if !component.at.is_empty() {
         let at = format!("at {}", component.at.join(", "));
         rows.extend(wrapped("", &at, room, 2, Paint::Dim));
@@ -269,7 +305,11 @@ pub fn component_table(reports: &[Report], color: bool) -> String {
                     (None, Some(warning)) => &warning.id,
                     (None, None) => "",
                 }),
-                short(component.fixed.as_deref().unwrap_or_default()),
+                match (&component.fixed, component.known_in_fixed.len()) {
+                    (None, _) => String::new(),
+                    (Some(fixed), 0) => short(fixed),
+                    (Some(fixed), known) => format!("{} (has {known})", short(fixed)),
+                },
                 String::new(),
             ];
             rows.push((cells, paint));
@@ -320,6 +360,7 @@ mod tests {
             published: None,
             fixed: fixed.map(str::to_string),
             summary: None,
+            is_followed: true,
         }
     }
 
@@ -329,6 +370,7 @@ mod tests {
             version: "1.0.0".into(),
             at: Vec::new(),
             fixed: flaws.iter().find_map(|flaw| flaw.fixed.clone()),
+            known_in_fixed: Vec::new(),
             flaws,
             warnings: Vec::new(),
         }
@@ -341,6 +383,8 @@ mod tests {
             checked: vec!["lodash 1.0.0".into(), "ok 1.0.0".into()],
             components,
             unchecked: Vec::new(),
+            needs_all: false,
+            missing: Vec::new(),
             notes: Vec::new(),
             error: None,
         }
@@ -389,7 +433,7 @@ mod tests {
         let expected = "\
 ╭─ site.test ──────────────────────────────────────────────────── 1 EXPLOITED ─╮
 │ Checked   lodash 1.0.0, ok 1.0.0                                             │
-│ Unchecked PHP, React (no version), IIS 10.0 (no source covers it)            │
+│ Unchecked 3: PHP, React (no version), IIS 10.0 (no source covers it)         │
 │                                                                              │
 │           lodash 1.0.0  2 known, 1 of them fixed in 1.2.0                    │
 │           at https://api.site.test/                                          │
@@ -403,6 +447,59 @@ mod tests {
 1 target looked up: 1 exploited
 ";
         assert_eq!(component_cards(&[report], PLAIN), expected);
+    }
+
+    #[test]
+    fn a_version_to_go_to_is_shown_with_what_it_has_itself() {
+        let known = |name: &str| Component {
+            known_in_fixed: vec!["GHSA-1".into(), "GHSA-3".into()],
+            ..component(
+                name,
+                vec![
+                    flaw("GHSA-1", Tier::Known, None),
+                    flaw("GHSA-2", Tier::Known, Some("2.0.0-rc.1")),
+                ],
+            )
+        };
+        let long = known("@some-organisation/some-package");
+        let reports = [report(Status::Known, vec![known("lib"), long])];
+        let cards = component_cards(&reports, PLAIN);
+        let long = "\
+│           @some-organisation/some-package 1.0.0                              │
+│           2 known, 1 of them fixed in 2.0.0-rc.1 (a prerelease), which has 1 │
+│           of its own                                                         │
+";
+        assert!(cards.contains(long), "{cards}");
+        let table = component_table(&reports, false);
+        assert!(table.contains("2.0.0-rc.1 (has 2)"), "{table}");
+    }
+
+    #[test]
+    fn what_was_not_checked_stands_out_where_it_counts() {
+        let mut report = report(Status::Incomplete, Vec::new());
+        report.missing = vec!["CVEDB answered 500".into()];
+        report.unchecked = (0..90)
+            .map(|index| Unchecked {
+                why: Why::OtherRegistry,
+                name: format!("package-{index}"),
+                version: None,
+            })
+            .collect();
+        for (needs_all, paint) in [(true, "\u{1b}[33m"), (false, "\u{1b}[2m")] {
+            report.needs_all = needs_all;
+            let style = Style {
+                color: true,
+                ..PLAIN
+            };
+            let cards = component_cards(&[report.clone()], style);
+            assert!(cards.contains(&format!("{paint}90: package-0,")), "{cards}");
+        }
+        let cards = component_cards(&[report.clone()], PLAIN);
+        assert!(cards.contains(" PARTLY CHECKED "), "{cards}");
+        assert!(cards.contains("│ Missing   CVEDB answered 500 "), "{cards}");
+        assert!(cards.contains("… (--all)") && !cards.contains("package-89"));
+        let all = component_cards(&[report], Style { all: true, ..PLAIN });
+        assert!(all.contains("package-89 (from"), "{all}");
     }
 
     #[test]

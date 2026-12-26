@@ -9,6 +9,7 @@ mod diff;
 mod dns;
 mod domain;
 mod files;
+mod fixes;
 mod host;
 mod http;
 mod output;
@@ -20,9 +21,11 @@ mod testing;
 mod text;
 mod version;
 mod vuln;
+#[cfg(test)]
+mod whole_runs;
 
 use std::collections::HashSet;
-use std::io::{self, IsTerminal, Read, Write};
+use std::io::{self, IsTerminal, Write};
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 use std::time::Duration;
@@ -35,7 +38,7 @@ use crate::cve::CveId;
 use crate::diff::{Store, Subject, Unsaved};
 use crate::dns::Dns;
 use crate::host::Request;
-use crate::http::{Api, Settings};
+use crate::http::{Api, MIB, Settings};
 use crate::output::Style;
 use crate::sources::Endpoints;
 use crate::sources::certlogs::CertLogs;
@@ -54,6 +57,9 @@ const DEFAULT_WIDTH: usize = 80;
 /// Longest piece of a rejected target quoted in an error message.
 const MAX_QUOTED_TARGET: usize = 80;
 
+/// Largest file that is read, in bytes.
+const MAX_INPUT: u64 = 64 * 1024 * 1024;
+
 /// Longest that crt.sh is waited for at least. It is slow, and asked once
 /// for each domain.
 const CRTSH_TIMEOUT: Duration = Duration::from_secs(45);
@@ -67,8 +73,8 @@ const CRTSH_TIMEOUT: Duration = Duration::from_secs(45);
 /// OSV.dev and the certificate logs.
 ///
 /// Exits with 0 when nothing was found that --fail-on is about, 1 when
-/// something was or when that could not be found out, and 2 on a usage error. With --diff, what was
-/// looked up before counts as fine when nothing changed.
+/// something was or when that could not be found out, and 2 on a usage error.
+/// With --diff, what was looked up before counts as fine when nothing changed.
 #[derive(Parser)]
 #[command(name = "zrecon", version)]
 struct Cli {
@@ -130,6 +136,15 @@ enum Command {
         /// Lockfiles, or directories to search for them
         #[arg(value_name = "PATH", default_value = ".")]
         paths: Vec<PathBuf>,
+
+        /// Do not fail for packages that were not looked up, such as private ones
+        #[arg(long)]
+        allow_unchecked: bool,
+
+        /// Look up packages from other registries as if they were from the
+        /// public one, which tells OSV their names
+        #[arg(long)]
+        assume_public: bool,
     },
 }
 
@@ -202,23 +217,27 @@ impl Sources {
             timeout: settings.timeout.max(CRTSH_TIMEOUT),
             ..settings
         };
-        let crtsh = Api::new("crt.sh", client.clone(), patient, 1);
+        // Large domains have hundreds of thousands of certificates.
+        let crtsh = Api::new("crt.sh", client.clone(), patient, 1).up_to(32 * MIB);
         Ok(Sources {
             dns: Dns::system(),
             certlogs: CertLogs::new(
                 (crtsh, &endpoints.crtsh),
-                (api("Cert Spotter", 1), &endpoints.certspotter),
+                (
+                    api("Cert Spotter", 1).up_to(8 * MIB),
+                    &endpoints.certspotter,
+                ),
                 cache_dir,
             ),
             internetdb: InternetDb::new(api("InternetDB", 8), &endpoints.internetdb, cache_dir),
             ripestat: RipeStat::new(api("RIPEstat", 4), &endpoints.ripestat, cache_dir),
-            osv: Osv::new(api("OSV", 8), &endpoints.osv, cache_dir),
+            osv: Osv::new(api("OSV", 8).up_to(16 * MIB), &endpoints.osv, cache_dir),
             intel: Intel {
-                kev: Kev::new(api("KEV", 1), &endpoints.kev, cache_dir),
+                kev: Kev::new(api("KEV", 1).up_to(16 * MIB), &endpoints.kev, cache_dir),
                 epss: Epss::new(api("EPSS", 2), &endpoints.epss, cache_dir),
                 cvedb: CveDb::new(
                     api("CVEDB", 8).impatient(),
-                    api("CVEDB", 4).impatient(),
+                    api("CVEDB", 4).impatient().up_to(16 * MIB),
                     &endpoints.cvedb,
                     cache_dir,
                 ),
@@ -316,10 +335,19 @@ fn main() -> ExitCode {
         Ok(true) => ExitCode::SUCCESS,
         Ok(false) => ExitCode::from(1),
         Err(error) => {
-            eprintln!("error: {error:#}");
+            eprintln!("{}", error_text(&error));
             ExitCode::from(2)
         }
     }
+}
+
+/// What to say of an error. It can name files that a stranger named.
+fn error_text(error: &anyhow::Error) -> String {
+    let lines: Vec<String> = format!("error: {error:#}")
+        .lines()
+        .map(text::clean)
+        .collect();
+    lines.join("\n")
 }
 
 fn settings(common: &Common) -> Settings {
@@ -369,6 +397,8 @@ struct Show<R> {
     cards: fn(&[R], Style) -> String,
     table: fn(&[R], bool) -> String,
     is_fine: fn(&R, FailOn) -> bool,
+    /// What a card says besides the results, for which a table has no room.
+    asides: fn(&R) -> Vec<String>,
     /// What makes a run fail unless told otherwise.
     fail_on: FailOn,
 }
@@ -387,7 +417,10 @@ impl<R: Serialize> Show<R> {
         reports.iter().all(|report| (self.is_fine)(report, fail_on))
     }
 
-    fn plain(&self, reports: &[R], notes: Vec<String>, how: How) -> Outcome {
+    fn plain(&self, reports: &[R], mut notes: Vec<String>, how: How) -> Outcome {
+        if let Format::Table = how.format {
+            notes.splice(0..0, reports.iter().flat_map(self.asides));
+        }
         Outcome {
             text: self.all(reports, how.format, how.style),
             notes,
@@ -435,13 +468,15 @@ impl<R: Serialize> Show<R> {
             let (compared, others): (Vec<_>, Vec<_>) =
                 compared.into_iter().partition(|result| result.is_compared);
             for result in &others {
-                notes.extend(result.notes.iter().cloned());
+                notes.extend(result.kept_error.iter().cloned());
             }
             if let Format::Table = format {
                 for result in &compared {
                     let named = |note| format!("{}: {note}", result.target);
                     notes.extend(result.notes.iter().map(named));
                 }
+                let others = others.iter().flat_map(|other| &other.reports);
+                notes.extend(others.flat_map(self.asides));
             }
             let others: Vec<R> = others.into_iter().flat_map(|other| other.reports).collect();
             if !others.is_empty() {
@@ -470,6 +505,7 @@ const VULNS: Show<Vuln> = Show {
     cards: |vulns, style| output::vuln_cards(vulns, style),
     table: |vulns, color| output::vuln_table(vulns, color),
     is_fine: |vuln, fail_on| !fail_on.is_met(vuln.status, vuln.exploited),
+    asides: |_| Vec::new(),
     fail_on: FailOn::Exploited,
 };
 
@@ -477,6 +513,7 @@ const HOSTS: Show<host::Report> = Show {
     cards: |reports, style| output::host_cards(reports, style),
     table: |reports, color| output::host_table(reports, color),
     is_fine: host::Report::is_fine,
+    asides: |_| Vec::new(),
     fail_on: FailOn::Exploited,
 };
 
@@ -484,6 +521,7 @@ const DOMAINS: Show<domain::Report> = Show {
     cards: |reports, style| output::domain_cards(reports, style),
     table: |reports, color| output::domain_table(reports, color),
     is_fine: domain::Report::is_fine,
+    asides: |report| named(&report.domain, &report.notes),
     fail_on: FailOn::Exploited,
 };
 
@@ -491,8 +529,15 @@ const COMPONENTS: Show<components::Report> = Show {
     cards: |reports, style| output::component_cards(reports, style),
     table: |reports, color| output::component_table(reports, color),
     is_fine: components::Report::is_fine,
+    asides: |report| named(&report.target, &report.missing),
     fail_on: FailOn::Exploited,
 };
+
+/// `notes` with what each is about.
+fn named(target: &str, notes: &[String]) -> Vec<String> {
+    let named = |note| format!("{target}: {note}");
+    notes.iter().map(named).collect()
+}
 
 /// As a check in CI, which has to hear of everything.
 const DEPS: Show<components::Report> = Show {
@@ -620,25 +665,45 @@ async fn run(cli: &Cli, sources: &Sources, state_dir: Option<&Path>) -> Result<O
                 None => COMPONENTS.plain(&reports, notes, how),
             }
         }
-        Command::Deps { paths } => {
+        Command::Deps {
+            paths,
+            allow_unchecked,
+            assume_public,
+        } => {
+            let options = deps::Options {
+                allow_unchecked: *allow_unchecked,
+                assume_public: *assume_public,
+            };
             let found = deps::find(paths).map_err(anyhow::Error::msg)?;
             let store = store("deps")?;
-            let mut requests = Vec::new();
-            for path in &found.lockfiles {
-                requests.push(deps::read(path, &read_text(path)?));
-            }
+            let requests = deps::read_all(&found.lockfiles, options);
             let (reports, more) = components::look_up(sources, requests).await;
-            let notes = found.notes().into_iter().chain(more).collect();
+            let mut notes: Vec<String> = found.notes().into_iter().chain(more).collect();
+            let unchecked = |report: &components::Report| match report.needs_all {
+                true => report.unchecked.clone(),
+                false => Vec::new(),
+            };
             match store {
                 Some(store) => {
+                    let mut first = Vec::new();
                     let subjects = found.lockfiles.iter().zip(reports).map(|(path, report)| {
                         let key = deps::key(path);
                         let before = store.read(&key);
+                        // The others fail for what is new only.
+                        if before.is_none() {
+                            first.extend(unchecked(&report));
+                        }
                         (diff::component_subject(report, key, false), before)
                     });
-                    DEPS.changes(&store, subjects.collect(), notes, how)
+                    let subjects = subjects.collect();
+                    notes.extend(deps::unchecked_note(first.iter()));
+                    DEPS.changes(&store, subjects, notes, how)
                 }
-                None => DEPS.plain(&reports, notes, how),
+                None => {
+                    let unchecked: Vec<_> = reports.iter().flat_map(unchecked).collect();
+                    notes.extend(deps::unchecked_note(unchecked.iter()));
+                    DEPS.plain(&reports, notes, how)
+                }
             }
         }
     };
@@ -725,37 +790,18 @@ fn lines(path: &Path) -> Result<Vec<String>> {
 
 /// The text in a file, or on stdin for `-`.
 fn read_text(path: &Path) -> Result<String> {
-    let mut content = Vec::new();
-    if path == Path::new("-") {
-        io::stdin().read_to_end(&mut content)
-    } else {
-        std::fs::File::open(path).and_then(|mut file| file.read_to_end(&mut content))
-    }
-    .with_context(|| format!("cannot read {}", name_of(path)))?;
-    Ok(decode(&content))
-}
-
-/// Reads bytes as text. Windows tools start files with a byte order mark, and
-/// PowerShell writes UTF-16, in which no CVE would be found if it were taken
-/// for UTF-8.
-fn decode(content: &[u8]) -> String {
-    let utf16 = |bytes: &[u8], unit: fn([u8; 2]) -> u16| {
-        let (pairs, _) = bytes.as_chunks::<2>();
-        let units: Vec<u16> = pairs.iter().map(|pair| unit(*pair)).collect();
-        String::from_utf16_lossy(&units)
+    let content = match path == Path::new("-") {
+        true => files::read_all(io::stdin(), MAX_INPUT),
+        false => std::fs::File::open(path).and_then(|file| files::read_all(file, MAX_INPUT)),
     };
-    match content {
-        [0xff, 0xfe, rest @ ..] => utf16(rest, u16::from_le_bytes),
-        [0xfe, 0xff, rest @ ..] => utf16(rest, u16::from_be_bytes),
-        [0xef, 0xbb, 0xbf, rest @ ..] => String::from_utf8_lossy(rest).into_owned(),
-        _ => String::from_utf8_lossy(content).into_owned(),
-    }
+    let content = content.with_context(|| format!("cannot read {}", name_of(path)))?;
+    Ok(files::decode(&content))
 }
 
 fn name_of(path: &Path) -> String {
     match path == Path::new("-") {
         true => "stdin".into(),
-        false => path.display().to_string(),
+        false => text::clean(&path.display().to_string()),
     }
 }
 
@@ -967,7 +1013,8 @@ mod tests {
         let state = TempDir::new();
         let lockfile = |version: &str| {
             let text = format!(
-                r#"{{"lockfileVersion":3,"packages":{{"node_modules/lodash":{{"version":"{version}"}}}}}}"#
+                r#"{{"lockfileVersion":3,"packages":{{"node_modules/lodash":{{"version":"{version}",
+                    "resolved":"https://registry.npmjs.org/lodash/-/lodash-{version}.tgz"}}}}}}"#
             );
             std::fs::write(dir.path().join("package-lock.json"), text).unwrap();
         };

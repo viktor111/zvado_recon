@@ -1,7 +1,7 @@
 //! Looking up addresses: what is known to be open there, whose network it
 //! is, and which CVEs come with it.
 
-use std::collections::{BTreeSet, HashMap};
+use std::collections::{BTreeSet, HashMap, HashSet};
 use std::net::IpAddr;
 use std::time::Duration;
 
@@ -20,7 +20,7 @@ use crate::vuln::{FailOn, Tier, Vuln, count};
 const RESOLVED_AT_ONCE: usize = 32;
 
 /// Most addresses of one name that are looked up.
-const MAX_ADDRESSES: usize = 16;
+pub const MAX_ADDRESSES: usize = 16;
 
 /// Most items that a note names.
 const MAX_NAMED: usize = 4;
@@ -41,6 +41,8 @@ pub enum Status {
     HighEpss,
     /// There are CVEs, none of them singled out.
     Known,
+    /// Nothing was found, but not everything could be looked up.
+    Incomplete,
     /// InternetDB knows the address and lists no CVEs.
     Clear,
     /// InternetDB knows nothing of the address.
@@ -48,11 +50,12 @@ pub enum Status {
 }
 
 impl Status {
-    pub const ALL: [Status; 6] = [
+    pub const ALL: [Status; 7] = [
         Status::Error,
         Status::Exploited,
         Status::HighEpss,
         Status::Known,
+        Status::Incomplete,
         Status::Clear,
         Status::NoData,
     ];
@@ -63,6 +66,7 @@ impl Status {
             Status::Exploited => "exploited",
             Status::HighEpss => "high EPSS",
             Status::Known => "known CVEs",
+            Status::Incomplete => "partly checked",
             Status::Clear => "no CVEs",
             Status::NoData => "no data",
         }
@@ -304,9 +308,10 @@ fn report(target: &str, host: Option<&Host>, vulns: &HashMap<CveId, Vuln>) -> Re
     report.hostnames = host.hostnames.clone();
     report.tags = host.tags.clone();
     report.cpes = host.cpes.clone();
+    let mut seen = HashSet::new();
     for cpe in &host.cpes {
         let name = software(cpe).unwrap_or_else(|| cpe.clone());
-        if !report.software.contains(&name) {
+        if seen.insert(name.clone()) {
             report.software.push(name);
         }
     }

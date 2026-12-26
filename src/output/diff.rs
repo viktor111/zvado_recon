@@ -102,6 +102,7 @@ fn change_rows<R>(how: How, result: &Compared<R>, style: Style) -> Vec<Row> {
             (Kind::Port, "ports"),
             (Kind::Vuln, "vulnerabilities"),
             (Kind::Software, "software"),
+            (Kind::Unchecked, "not checked"),
         ]
         .map(|(kind, label)| (of(kind), label))
         .to_vec();
@@ -114,6 +115,7 @@ fn change_rows<R>(how: How, result: &Compared<R>, style: Style) -> Vec<Row> {
 fn title(change: &Change) -> String {
     match change.kind {
         Kind::Port => format!("port {}", change.what),
+        Kind::Unchecked => format!("{} (not checked)", change.what),
         _ => change.what.clone(),
     }
 }
@@ -222,6 +224,7 @@ mod tests {
             changes,
             errors: Vec::new(),
             notes: Vec::new(),
+            kept_error: None,
             reports: Vec::new(),
             is_compared: true,
         }

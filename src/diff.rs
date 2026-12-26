@@ -4,7 +4,7 @@
 //! Something counts as gone only when its address was looked up again and it
 //! was not there. A source that fails therefore never looks like a change.
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::io;
 use std::path::{Path, PathBuf};
 
@@ -13,7 +13,8 @@ use serde::{Deserialize, Serialize};
 use crate::components;
 use crate::domain::{self, State};
 use crate::files;
-use crate::host;
+use crate::host::{self, name_some};
+use crate::target::is_public;
 use crate::vuln::{Tier, Vuln, count};
 
 /// How the files are laid out. Raised when a change would make an older file
@@ -48,6 +49,15 @@ pub struct Look {
     /// said to be gone.
     #[serde(skip)]
     pub partial: bool,
+    /// Addresses there that were left out of this look.
+    #[serde(skip)]
+    pub others: BTreeSet<String>,
+    /// Addresses there that nothing could be found out about.
+    #[serde(skip)]
+    pub failed: BTreeSet<String>,
+    /// Those of `places` that may belong to a CDN, and then do not count.
+    #[serde(skip)]
+    pub doubtful: BTreeSet<String>,
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
@@ -61,9 +71,39 @@ pub struct Place {
     pub software: BTreeSet<String>,
     #[serde(default)]
     pub vulns: BTreeMap<String, Tier>,
+    /// What else each of `vulns` is known as. An advisory can get a CVE after
+    /// a while, and then goes by that.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    aliases: BTreeMap<String, BTreeSet<String>>,
+    /// The packages that were not looked up. `None` when that was not kept.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    unchecked: Option<BTreeSet<String>>,
+    /// Whether it was there without anything being found out about it.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    unseen: bool,
 }
 
 impl Place {
+    /// All names of one of its vulnerabilities.
+    fn names<'a>(&'a self, id: &'a str) -> impl Iterator<Item = &'a str> {
+        let aliases = self.aliases.get(id).into_iter().flatten();
+        std::iter::once(id).chain(aliases.map(String::as_str))
+    }
+
+    /// What each vulnerability is listed as, by all of its names.
+    fn by_name(&self) -> HashMap<&str, &str> {
+        let ids = self.vulns.keys().map(String::as_str);
+        ids.flat_map(|id| self.names(id).map(move |name| (name, id)))
+            .collect()
+    }
+
+    /// How urgent the vulnerability that `there` lists as `id` is here, if it
+    /// is known here by any of its names. `by_name` is of this place.
+    fn tier_of(&self, by_name: &HashMap<&str, &str>, there: &Place, id: &str) -> Option<Tier> {
+        let same = there.names(id).filter_map(|name| by_name.get(name));
+        same.filter_map(|same| self.vulns.get(*same)).min().copied()
+    }
+
     /// `3 ports, 4 CVEs`.
     fn describe(&self) -> String {
         format!(
@@ -100,6 +140,10 @@ pub struct Compared<R> {
     pub changes: Vec<Change>,
     pub errors: Vec<String>,
     pub notes: Vec<String>,
+    /// The one of `notes` that says why there was nothing to compare with,
+    /// when there should have been. It is not about what was looked up.
+    #[serde(skip)]
+    pub kept_error: Option<String>,
     pub reports: Vec<R>,
     /// Whether there was something to compare, on both sides.
     #[serde(skip)]
@@ -144,6 +188,8 @@ pub enum Kind {
     Port,
     /// Before what is known against it, which a new version explains.
     Software,
+    /// A package that is not looked up.
+    Unchecked,
     Vuln,
 }
 
@@ -155,6 +201,7 @@ impl Kind {
             Kind::Port => "port",
             Kind::Vuln => "vuln",
             Kind::Software => "software",
+            Kind::Unchecked => "unchecked",
         }
     }
 }
@@ -239,11 +286,15 @@ pub struct Before {
 }
 
 impl Before {
+    pub fn is_none(&self) -> bool {
+        self.kept.is_none()
+    }
+
     /// The names that led somewhere.
     pub fn names(&self) -> Vec<String> {
         let names = self.kept.iter().flat_map(|kept| &kept.look.names);
         names
-            .filter(|(_, state)| **state != State::Gone)
+            .filter(|(_, state)| led_somewhere(**state))
             .map(|(name, _)| name.clone())
             .collect()
     }
@@ -317,6 +368,7 @@ impl Store {
             changes: Vec::new(),
             errors: subject.errors,
             notes: subject.notes,
+            kept_error: before.error.clone(),
             reports: subject.reports,
             is_compared: before.kept.is_some() && subject.look.is_some(),
             target: subject.target,
@@ -329,8 +381,10 @@ impl Store {
             place.seen = now;
         }
         let look = match before.kept {
-            None => look,
+            None => first(look, now),
             Some(kept) => {
+                compared.errors.extend(silent_names(&kept.look, &look));
+                compared.notes.extend(leave_doubtful(&kept.look, &mut look));
                 compared.notes.extend(look_notes(&kept.look, &look));
                 compared.changes = changes(&kept.look, &look);
                 merge(kept.look, look, now)
@@ -341,10 +395,7 @@ impl Store {
             format: FORMAT,
             target: subject.key,
             at: now,
-            look: Look {
-                names: known(&look.names),
-                ..look
-            },
+            look,
         };
         (compared, Some(Unsaved { path, kept }))
     }
@@ -355,6 +406,70 @@ fn hash(text: &str) -> u64 {
     text.bytes().fold(0xcbf2_9ce4_8422_2325, |hash, byte| {
         (hash ^ u64::from(byte)).wrapping_mul(0x0100_0000_01b3)
     })
+}
+
+/// What to keep of the first look: that something was there as well, even if
+/// it was not looked at. It is no news when it is.
+fn first(mut look: Look, now: u64) -> Look {
+    let unseen = look.others.iter().chain(&look.failed);
+    add_unseen(&mut look.places, unseen, now);
+    look
+}
+
+fn add_unseen<'a>(
+    places: &mut BTreeMap<String, Place>,
+    unseen: impl Iterator<Item = &'a String>,
+    now: u64,
+) {
+    for address in unseen {
+        places.entry(address.clone()).or_insert_with(|| Place {
+            seen: now,
+            unseen: true,
+            ..Place::default()
+        });
+    }
+}
+
+/// Whether a name in this state is one to follow, whatever the logs say.
+fn led_somewhere(state: State) -> bool {
+    matches!(state, State::Online | State::Private | State::Dangling)
+}
+
+/// Says so if there is no answer any more about names that led somewhere.
+/// Whoever answers for them could otherwise keep a change to themselves.
+fn silent_names(before: &Look, now: &Look) -> Option<String> {
+    let names: Vec<&String> = now
+        .names
+        .iter()
+        .filter(|(_, state)| **state == State::Unsure)
+        .filter(|(name, _)| before.names.get(*name).copied().is_some_and(led_somewhere))
+        .map(|(name, _)| name)
+        .collect();
+    let named = name_some(&names);
+    (!names.is_empty())
+        .then(|| format!("the DNS gave no answer about {named}, which led somewhere before"))
+}
+
+/// Takes the addresses out of `now` that are new and may belong to a CDN.
+/// They are looked at again when it is known whether they do.
+fn leave_doubtful(before: &Look, now: &mut Look) -> Option<String> {
+    let new: Vec<&String> = now
+        .doubtful
+        .iter()
+        .filter(|address| !before.places.contains_key(*address))
+        .collect();
+    for address in &new {
+        now.places.remove(*address);
+    }
+    let (is, was) = match new.len() {
+        0 => return None,
+        1 => ("is", "it was"),
+        _ => ("are", "they were"),
+    };
+    Some(format!(
+        "{} {is} new, but {was} not compared: there is no telling whether a CDN is behind it.",
+        name_some(&new)
+    ))
 }
 
 /// The names about which something was found out.
@@ -373,6 +488,12 @@ fn changes(before: &Look, now: &Look) -> Vec<Change> {
     let mut changes = name_changes(before, now);
     for (place, there) in &now.places {
         match before.places.get(place) {
+            // It is known to have been there, and what is there is not new
+            // either. What matters is still named, as nobody has seen it.
+            Some(earlier) if earlier.unseen => {
+                let new = place_changes(place, &Place::default(), there);
+                changes.extend(new.into_iter().filter(Change::is_urgent));
+            }
             Some(earlier) => {
                 changes.extend(place_changes(place, earlier, there));
                 if !now.partial {
@@ -414,6 +535,9 @@ fn name_changes(before: &Look, now: &Look) -> Vec<Change> {
             (Some(earlier), state) if earlier == state => continue,
             // Logs are full of names that are long gone.
             (None, State::Gone) => continue,
+            // The first look came across it, without finding out more.
+            (Some(State::Unsure | State::Skipped), State::Dangling) => How::New,
+            (Some(State::Unsure | State::Skipped), _) => continue,
             (None | Some(State::Gone), _) => How::New,
             (Some(_), State::Gone) => How::Gone,
             (Some(_), _) => How::Changed,
@@ -437,8 +561,14 @@ fn place_changes(place: &str, before: &Place, now: &Place) -> Vec<Change> {
     for software in now.software.difference(&before.software) {
         changes.push(Change::new(How::New, Kind::Software, software).at(place));
     }
+    if let (Some(earlier), Some(unchecked)) = (&before.unchecked, &now.unchecked) {
+        for name in unchecked.difference(earlier) {
+            changes.push(Change::new(How::New, Kind::Unchecked, name).at(place));
+        }
+    }
+    let by_name = before.by_name();
     for (id, tier) in &now.vulns {
-        let earlier = before.vulns.get(id).copied();
+        let earlier = before.tier_of(&by_name, now, id);
         let how = match earlier {
             None => How::New,
             Some(earlier) if *tier < earlier && *tier <= Tier::HighEpss => How::Worse,
@@ -463,8 +593,9 @@ fn gone(place: &str, before: &Place, now: &Place) -> Vec<Change> {
     for software in before.software.difference(&now.software) {
         changes.push(Change::new(How::Gone, Kind::Software, software).at(place));
     }
+    let by_name = now.by_name();
     for (id, tier) in &before.vulns {
-        if !now.vulns.contains_key(id) {
+        if now.tier_of(&by_name, before, id).is_none() {
             changes.push(Change {
                 before: Some(tier.label()),
                 tier: Some(*tier),
@@ -516,16 +647,37 @@ fn merge(before: Look, now: Look, at: u64) -> Look {
     for (place, mut earlier) in before.places {
         match places.get_mut(&place) {
             Some(there) => {
-                for (id, tier) in &mut there.vulns {
-                    // A score that moves around the limit, or a source that
-                    // is out, must not make the same CVE news again.
-                    if let Some(earlier) = earlier.vulns.get(id) {
-                        *tier = (*tier).min(*earlier);
-                    }
+                // A score that moves around the limit, or a source that is
+                // out, must not make the same CVE news again.
+                let by_name = earlier.by_name();
+                let worst: Vec<Tier> = there
+                    .vulns
+                    .iter()
+                    .map(|(id, tier)| {
+                        let earlier = earlier.tier_of(&by_name, there, id);
+                        earlier.map_or(*tier, |earlier| earlier.min(*tier))
+                    })
+                    .collect();
+                for (tier, worst) in there.vulns.values_mut().zip(worst) {
+                    *tier = worst;
+                }
+                if there.unchecked.is_none() {
+                    there.unchecked = earlier.unchecked.take();
                 }
                 if now.partial {
-                    earlier.vulns.append(&mut there.vulns);
-                    there.vulns = earlier.vulns;
+                    let by_name = there.by_name();
+                    let missing: Vec<(String, Tier)> = earlier
+                        .vulns
+                        .iter()
+                        .filter(|(id, _)| there.tier_of(&by_name, &earlier, id).is_none())
+                        .map(|(id, tier)| (id.clone(), *tier))
+                        .collect();
+                    for (id, tier) in missing {
+                        let aliases = earlier.aliases.remove_entry(&id);
+                        there.aliases.extend(aliases);
+                        there.vulns.insert(id, tier);
+                    }
+                    there.software.append(&mut earlier.software);
                 }
             }
             None if at.saturating_sub(earlier.seen) < REMEMBERED => {
@@ -534,6 +686,7 @@ fn merge(before: Look, now: Look, at: u64) -> Look {
             None => {}
         }
     }
+    add_unseen(&mut places, now.others.iter(), at);
     Look {
         source: now.source.or(before.source),
         names,
@@ -549,6 +702,7 @@ fn place(report: &host::Report) -> Place {
         ports: report.ports.iter().copied().collect(),
         software: report.software.iter().cloned().collect(),
         vulns: tiers(&report.vulns),
+        ..Place::default()
     }
 }
 
@@ -595,7 +749,9 @@ pub fn host_subjects(reports: Vec<host::Report>) -> Vec<Subject<host::Report>> {
         }
     }
     for subject in &mut subjects {
-        let (look, errors) = hosts(&subject.reports, |_| true);
+        let (mut look, errors) = hosts(&subject.reports, |_| true);
+        let others = subject.reports.iter().flat_map(|r| &r.other_addresses);
+        look.others = others.map(ToString::to_string).collect();
         subject.look = Some(look).filter(|look| !look.places.is_empty());
         subject.errors = errors;
     }
@@ -617,6 +773,20 @@ pub fn domain_subject(report: domain::Report) -> Subject<domain::Report> {
     // address is another one tomorrow.
     let (mut look, errors) = hosts(&report.hosts, |host| !host.is_cdn());
     look.source = report.source.clone();
+    // Without its network, one may be a CDN's without anyone knowing.
+    look.doubtful = report
+        .hosts
+        .iter()
+        .filter(|host| host.network.is_none())
+        .filter_map(|host| host.address.map(|address| address.to_string()))
+        .collect();
+    let looked_up: BTreeSet<&str> = report.hosts.iter().map(|h| h.target.as_str()).collect();
+    let led_to = report.names.iter().flat_map(|name| &name.addresses);
+    look.others = led_to
+        .filter(|address| is_public(**address))
+        .map(ToString::to_string)
+        .filter(|address| !looked_up.contains(address.as_str()))
+        .collect();
     for name in &report.names {
         look.names.insert(name.name.clone(), name.state);
         let leads_to = match (&name.alias, &name.addresses[..]) {
@@ -645,7 +815,11 @@ fn hosts(reports: &[host::Report], counts: impl Fn(&host::Report) -> bool) -> (L
     let mut failed = Vec::new();
     for report in reports {
         match (&report.error, report.address) {
-            (Some(error), _) => failed.push((report, error)),
+            (Some(error), address) => {
+                look.failed
+                    .extend(address.map(|address| address.to_string()));
+                failed.push((report, error));
+            }
             (None, Some(address)) if counts(report) => {
                 let address = address.to_string();
                 if let Some(name) = report.names.first() {
@@ -688,12 +862,22 @@ pub fn component_subject(
     }
     for component in &report.components {
         for flaw in &component.flaws {
-            let what = format!("{} in {}", flaw.id, component.name);
-            place.vulns.insert(what, flaw.status);
+            let what = |id: &str| format!("{id} in {}", component.name);
+            let aliases = flaw.aliases.iter().map(|alias| what(alias)).collect();
+            if !flaw.aliases.is_empty() {
+                place.aliases.insert(what(&flaw.id), aliases);
+            }
+            place.vulns.insert(what(&flaw.id), flaw.status);
         }
     }
+    // Without their versions, or each update of a package that is never
+    // looked up would be news.
+    let unchecked = report.unchecked.iter().map(|item| item.name.clone());
+    place.unchecked = report.needs_all.then(|| unchecked.collect());
     let look = Look {
         places: BTreeMap::from([(String::new(), place)]),
+        // What a source left open is not gone.
+        partial: !report.missing.is_empty(),
         ..Look::default()
     };
     let unsure = report.flaws().filter(|flaw| flaw.exploited.is_none());
@@ -703,7 +887,12 @@ pub fn component_subject(
         key,
         // Of a part that was not looked up, nothing can be said to be gone.
         look: report.error.is_none().then_some(look),
-        errors: report.error.iter().cloned().chain(unsure).collect(),
+        errors: [&report.error.iter().cloned().collect(), &report.missing]
+            .into_iter()
+            .flatten()
+            .cloned()
+            .chain(unsure)
+            .collect(),
         // This one holds for everything that was shown before as well.
         notes: report
             .notes
@@ -916,6 +1105,27 @@ mod tests {
             ["new c: gone to online", "gone a: online to gone"]
         );
         assert_eq!(changes[2], ["new d"]);
+    }
+
+    #[test]
+    fn what_was_left_out_the_first_time_is_no_news() {
+        let vulns = [("CVE-1", Tier::Exploited), ("CVE-2", Tier::Known)];
+        // As without `--all-addresses`, and then with it.
+        let one = || Look {
+            others: BTreeSet::from(["2.2.2.2".to_string()]),
+            ..look(&[], &[("1.1.1.1", there(&[80], &[]))])
+        };
+        let all = |vulns: &[(&str, Tier)]| {
+            let first = ("1.1.1.1", there(&[80], &[]));
+            look(&[], &[first, ("2.2.2.2", there(&[80], vulns))])
+        };
+        let changes = follow(vec![one(), all(&[]), one(), all(&[]), all(&vulns)]);
+        assert!(changes[..3].iter().all(Vec::is_empty), "{changes:?}");
+        assert_eq!(changes[3].len(), 2);
+        // What matters is named, though it may have been there all along.
+        let changes = follow(vec![one(), all(&vulns), all(&vulns)]);
+        assert_eq!(changes[0], ["new CVE-1 on 2.2.2.2"]);
+        assert!(changes[1].is_empty());
     }
 
     #[test]

@@ -20,8 +20,11 @@ const MAX_UNSEEN: usize = 8;
 /// being shown by it: control characters (escape, newline, tab and the rest)
 /// and the marks that reorder surrounding text. Characters that take up no
 /// column are dropped where there are more in a row than writing has.
+///
+/// Also breaks up the `##[` that GitHub Actions takes for a command to itself
+/// wherever it is in a line.
 pub fn clean(text: &str) -> String {
-    thinned(text)
+    let clean: String = thinned(text)
         .chars()
         .map(|c| {
             if acts_on_a_terminal(c) {
@@ -30,11 +33,15 @@ pub fn clean(text: &str) -> String {
                 c
             }
         })
-        .collect()
+        .collect();
+    match clean.contains("##[") {
+        true => clean.replace("##[", "## ["),
+        false => clean,
+    }
 }
 
 /// Whether `c` is acted on by a terminal, where another character is shown.
-fn acts_on_a_terminal(c: char) -> bool {
+pub fn acts_on_a_terminal(c: char) -> bool {
     c.is_control() || reorders_text(c)
 }
 
@@ -116,6 +123,34 @@ fn start(text: &str, columns: usize) -> &str {
         prefix = &prefix[..prefix.len() - last];
     }
     prefix
+}
+
+/// `text` if it fits in `columns`, else its end after an ellipsis.
+pub fn keep_end(text: &str, columns: usize) -> String {
+    let text = thinned(text);
+    if width(&text) <= columns {
+        return text.into_owned();
+    }
+    if columns == 0 {
+        return String::new();
+    }
+    let columns = columns - 1;
+    let mut used = 0;
+    let mut cut = 0;
+    for (count, (index, c)) in text.char_indices().rev().enumerate() {
+        used += c.width().unwrap_or(1);
+        if used > columns || count >= most(columns) {
+            cut = index + c.len_utf8();
+            break;
+        }
+    }
+    // As in `start`, what is left may be wider than its parts.
+    let mut end = &text[cut..];
+    while width(end) > columns {
+        let first = end.chars().next().map_or(0, char::len_utf8);
+        end = &end[first..];
+    }
+    format!("…{end}")
 }
 
 /// Breaks `text` at whitespace into lines no wider than `columns`. A word
@@ -250,8 +285,11 @@ mod tests {
         for filler in ["\u{200d}", "\u{1}", "\u{301}", "x\u{200d}"] {
             let text = format!("{pairs}{}", filler.repeat(700_000));
             let started = std::time::Instant::now();
+            let turned: String = text.chars().rev().collect();
             for columns in [0, 1, 39, 80] {
                 assert!(width(&truncate(&text, columns)) <= columns);
+                assert!(width(&keep_end(&text, columns)) <= columns);
+                assert!(width(&keep_end(&turned, columns)) <= columns);
             }
             assert!(wrap(&text, 80).iter().all(|line| width(line) <= 80));
             let taken = started.elapsed();
@@ -300,6 +338,23 @@ mod tests {
         for columns in 0..20 {
             assert!(width(&truncate("a株b式c会d社e", columns)) <= columns);
         }
+    }
+
+    #[test]
+    fn the_end_is_kept_within_the_columns() {
+        assert_eq!(keep_end("a/b/c.lock", 10), "a/b/c.lock");
+        assert_eq!(keep_end("a/b/c.lock", 7), "…c.lock");
+        assert_eq!(keep_end("株式会社テスト", 7), "…テスト");
+        assert_eq!(keep_end("abc", 0), "");
+        for columns in 0..20 {
+            assert!(width(&keep_end("a株b式c会d社e", columns)) <= columns);
+        }
+    }
+
+    #[test]
+    fn what_github_takes_for_a_command_is_broken_up() {
+        assert_eq!(clean("a ##[error]b"), "a ## [error]b");
+        assert_eq!(clean("## [x] #[y]"), "## [x] #[y]");
     }
 
     #[test]

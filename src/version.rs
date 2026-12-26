@@ -2,10 +2,20 @@
 
 use std::cmp::Ordering;
 
+/// What comes after the numbers of a version makes it.
+#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+enum Stage {
+    /// Something that leads to a release, such as `rc.1`.
+    Before,
+    Release,
+    /// Something put out after it, such as `post1`.
+    After,
+}
+
 /// Which of two versions is the later one. Numbers count as numbers, missing
 /// ones as zero, and what follows a `-` or a letter comes before the release
-/// it leads to. That covers semantic versions, and is close enough for the
-/// others.
+/// it leads to, unless it is known to mean something else. That covers
+/// semantic versions, and is close enough for the others.
 pub fn compare(a: &str, b: &str) -> Ordering {
     let (a_numbers, a_rest) = split(a);
     let (b_numbers, b_rest) = split(b);
@@ -14,12 +24,29 @@ pub fn compare(a: &str, b: &str) -> Ordering {
     (0..length)
         .map(|index| number(&a_numbers, index).cmp(&number(&b_numbers, index)))
         .find(|order| order.is_ne())
-        .unwrap_or_else(|| match (a_rest.is_empty(), b_rest.is_empty()) {
-            (true, true) => Ordering::Equal,
-            (true, false) => Ordering::Greater,
-            (false, true) => Ordering::Less,
-            (false, false) => compare_rest(a_rest, b_rest),
+        .unwrap_or_else(|| match (stage(a_rest), stage(b_rest)) {
+            (Stage::Release, Stage::Release) => Ordering::Equal,
+            (a, b) => a.cmp(&b).then_with(|| compare_rest(a_rest, b_rest)),
         })
+}
+
+/// Whether a version only leads to a release, as `2.0.0-rc.1` does.
+pub fn is_prerelease(version: &str) -> bool {
+    stage(split(version).1) == Stage::Before
+}
+
+fn stage(rest: &str) -> Stage {
+    let end = rest.find(|c: char| !c.is_ascii_alphabetic());
+    let (word, after) = rest.split_at(end.unwrap_or(rest.len()));
+    // Jetty ends its releases in the day they were built: `v20230217`.
+    let is_day = after.len() == 8 && after.bytes().all(|b| b.is_ascii_digit());
+    match word.to_ascii_lowercase().as_str() {
+        "" if rest.is_empty() => Stage::Release,
+        "v" if is_day => Stage::Release,
+        "final" | "release" | "ga" | "jre" | "android" => Stage::Release,
+        "post" | "sp" | "patch" => Stage::After,
+        _ => Stage::Before,
+    }
 }
 
 /// The numbers a version starts with, and what comes after them. What follows
@@ -100,6 +127,7 @@ mod tests {
             &["20.0rc1", "20.0", "20.0.4"],
             &["2.1.1", "2.1.1.1", "2.1.2"],
             &["9.4.30.v20200611", "9.4.31"],
+            &["1.0rc1", "1.0", "1.0.post1", "1.0.post2", "1.0.1"],
         ] {
             for pair in order.windows(2) {
                 assert_eq!(compare(pair[0], pair[1]), Ordering::Less, "{pair:?}");
@@ -110,8 +138,27 @@ mod tests {
             ("1.0", "1.0.0"),
             ("v1.2.3", "1.2.3"),
             ("1.0.0+a", "1.0.0+b"),
+            ("9.4.51", "9.4.51.v20230217"),
+            ("5.3.0", "5.3.0.RELEASE"),
         ] {
             assert_eq!(compare(a, b), Ordering::Equal, "{a} {b}");
+        }
+    }
+
+    #[test]
+    fn a_prerelease_is_told_from_a_release() {
+        for version in ["3.0.0-alpha.0", "2.0.0-rc.1", "20.0rc1", "1.0.0-canary.7"] {
+            assert!(is_prerelease(version), "{version}");
+        }
+        for version in [
+            "3.0.0",
+            "9.4.51.v20230217",
+            "31.1-jre",
+            "1.0.post1",
+            "1.0+b",
+            "7",
+        ] {
+            assert!(!is_prerelease(version), "{version}");
         }
     }
 

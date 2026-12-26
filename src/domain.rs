@@ -9,7 +9,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::Sources;
 use crate::dns::Answer;
-use crate::host::{self, Slot, Status};
+use crate::host::{self, MAX_ADDRESSES, Slot, Status};
 use crate::sources::certlogs::Certificates;
 use crate::target::{Target, is_public};
 use crate::vuln::{FailOn, Tier, count};
@@ -184,6 +184,7 @@ pub fn parse(input: &str) -> Result<String, String> {
 
 /// Looks up `domain`, checking at most `limit` names, and those of
 /// `remembered` in any case, whether or not a certificate log has them now.
+/// At most as many addresses are looked up.
 /// Returns the report and notes on sources that did not answer.
 pub async fn look_up(
     sources: &Sources,
@@ -239,7 +240,19 @@ pub async fn look_up(
     }
     notes.extend(name_notes(&names));
 
-    let (hosts, source_notes) = hosts(sources, &names).await;
+    let (led, left_out) = led_to(&names, limit);
+    if left_out > 0 {
+        let were = if left_out == 1 {
+            "address was"
+        } else {
+            "addresses were"
+        };
+        notes.push(format!(
+            "{left_out} more {were} not looked up. At most {MAX_ADDRESSES} are for each name, and \
+             {limit} in all (--limit)."
+        ));
+    }
+    let (hosts, source_notes) = hosts(sources, led).await;
     let mut names: Vec<Name> = names.into_iter().map(|(name, _)| name).collect();
     names.sort_by(|a, b| a.state.cmp(&b.state).then_with(|| a.name.cmp(&b.name)));
 
@@ -330,17 +343,52 @@ fn name_notes(names: &[(Name, Option<String>)]) -> Vec<String> {
     notes
 }
 
-/// Reports on each address that the names lead to, the most urgent first.
-async fn hosts(
-    sources: &Sources,
+/// The addresses to look up, with the names that lead to each, and how many
+/// more there are. How many a name has is up to whoever answers for it, and
+/// each costs the sources a question, so there is a limit for each name and
+/// one for all. Every name has its first address looked up before any has its
+/// second.
+fn led_to(
     names: &[(Name, Option<String>)],
-) -> (Vec<host::Report>, Vec<String>) {
+    limit: usize,
+) -> (BTreeMap<IpAddr, BTreeSet<&str>>, usize) {
+    let public = |name: &'_ Name| -> Vec<IpAddr> {
+        let addresses = name.addresses.iter().copied();
+        addresses.filter(|address| is_public(*address)).collect()
+    };
+    let addresses: Vec<(&str, Vec<IpAddr>)> = names
+        .iter()
+        .map(|(name, _)| (name.name.as_str(), public(name)))
+        .collect();
     let mut led: BTreeMap<IpAddr, BTreeSet<&str>> = BTreeMap::new();
-    for (name, _) in names {
-        for address in name.addresses.iter().filter(|address| is_public(**address)) {
-            led.entry(*address).or_default().insert(&name.name);
+    for turn in 0..MAX_ADDRESSES {
+        for address in addresses.iter().filter_map(|(_, all)| all.get(turn)) {
+            if led.len() < limit {
+                led.entry(*address).or_default();
+            }
         }
     }
+    let mut left_out = BTreeSet::new();
+    for (name, all) in addresses {
+        for address in all {
+            match led.get_mut(&address) {
+                Some(names) => {
+                    names.insert(name);
+                }
+                None => {
+                    left_out.insert(address);
+                }
+            }
+        }
+    }
+    (led, left_out.len())
+}
+
+/// Reports on each address that is led to, the most urgent first.
+async fn hosts(
+    sources: &Sources,
+    led: BTreeMap<IpAddr, BTreeSet<&str>>,
+) -> (Vec<host::Report>, Vec<String>) {
     let slots = led
         .iter()
         .map(|(address, names)| Slot {
@@ -508,6 +556,34 @@ mod tests {
         );
         assert!(report.notes[0].starts_with("6 names were left out"));
         assert!(report.is_fine(FailOn::Exploited));
+    }
+
+    #[tokio::test]
+    async fn a_domain_does_not_decide_how_much_is_asked() {
+        let server = Server::start().await;
+        let names = ["a.site.test", "b.site.test", "c.site.test"];
+        server.answer("/crtsh/json", 200, &crtsh(&names));
+        let addresses: Vec<(&str, String)> = (0..3)
+            .flat_map(|name| (1..=20).map(move |n| (name, format!("9.9.{name}.{n}"))))
+            .map(|(name, address)| (names[name], address))
+            .collect();
+        let records: Vec<(&str, &str, &str)> = addresses
+            .iter()
+            .map(|(name, address)| (*name, "A", address.as_str()))
+            .collect();
+        let sources = sources_with_dns(&server, name_server(&records).await);
+        for (limit, looked_up) in [(100, 3 * MAX_ADDRESSES), (7, 7)] {
+            let (report, _) = look_up(&sources, "site.test", limit, &[]).await;
+            assert_eq!(report.hosts.len(), looked_up);
+            let left_out = format!("{} more addresses were not looked up", 60 - looked_up);
+            let note = report.notes.iter().find(|note| note.starts_with(&left_out));
+            assert!(note.is_some(), "{:?}", report.notes);
+            // Each name has its share.
+            for name in names {
+                let mut hosts = report.hosts.iter();
+                assert!(hosts.any(|host| host.names == [name]), "{name}");
+            }
+        }
     }
 
     #[tokio::test]

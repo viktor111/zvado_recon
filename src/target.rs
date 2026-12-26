@@ -63,11 +63,17 @@ impl Target {
             rest
         };
 
-        let host = host.strip_suffix('.').unwrap_or(host);
+        // Written out in full, a name ends in a dot, of which there are
+        // others than the one on the keyboard: `example.com。`
+        let dots = ['.', '。', '．', '｡'];
+        let host = host.strip_suffix(dots).unwrap_or(host);
         if host.is_empty() {
             return Err("empty host".into());
         }
         match Host::parse(host) {
+            Ok(Host::Domain(name)) if name.split('.').any(str::is_empty) => {
+                Err("invalid host name".into())
+            }
             Ok(Host::Domain(name)) if name.len() <= 253 => Ok(Target::Name(name)),
             Ok(Host::Domain(_)) => Err("host name is longer than 253 characters".into()),
             // `10.1` and `0x7f000001` are addresses to a browser. Here they
@@ -226,6 +232,7 @@ mod tests {
             ("https://user:pw@example.com:8443/a?b=c#d", "example.com"),
             ("example.com/?next=https://other.test/", "example.com"),
             ("münchen.de", "xn--mnchen-3ya.de"),
+            ("例え。test。", "xn--r8jz45g.test"),
         ] {
             assert_eq!(parse(input), expected, "{input}");
         }
@@ -243,6 +250,10 @@ mod tests {
             "[::1",
             "[::1]x",
             "[example.com]",
+            ".",
+            "example.com..",
+            "example.com。.",
+            "a..test",
             "a b.test",
             "a\x1b[2J.test",
             "10.1",

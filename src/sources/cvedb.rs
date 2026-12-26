@@ -82,8 +82,15 @@ pub struct CveDb {
     base: String,
     cache: Cache<Option<Details>>,
     listings: Cache<Vec<CveId>>,
-    /// What got no answer, and the reason.
-    silent: Cache<String>,
+    silent: Cache<Silence>,
+}
+
+/// A question that got no answer.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+struct Silence {
+    error: String,
+    /// How long an answer was waited for.
+    waited: Duration,
 }
 
 impl CveDb {
@@ -106,7 +113,7 @@ impl CveDb {
         if let Some(ids) = self.listings.get(&key) {
             return Ok(ids);
         }
-        if let Some(error) = self.silent.get(&key) {
+        if let Some(error) = self.silence(&key) {
             return Err(error);
         }
         let url = format!("{}/cves?cpe23=cpe:2.3:a:{key}&limit=1000", self.base);
@@ -136,7 +143,7 @@ impl CveDb {
             let key = id.to_string();
             if let Some(details) = self.cache.get(&key) {
                 answers.found.extend(details.map(|details| (*id, details)));
-            } else if let Some(error) = self.silent.get(&key) {
+            } else if let Some(error) = self.silence(&key) {
                 answers.unanswered += 1;
                 answers.error.get_or_insert(error);
             } else {
@@ -169,8 +176,19 @@ impl CveDb {
 
     fn keep_silence(&self, key: &str, error: &str) {
         if is_silence(error) {
-            self.silent.put(key, error.to_string());
+            let silence = Silence {
+                error: error.to_string(),
+                waited: self.api.timeout(),
+            };
+            self.silent.put(key, silence);
         }
+    }
+
+    /// The error that a question ended in before, unless there is more time
+    /// for an answer now.
+    fn silence(&self, key: &str) -> Option<String> {
+        let silence = self.silent.get(key)?;
+        (self.api.timeout() <= silence.waited).then_some(silence.error)
     }
 
     async fn ask(&self, id: CveId) -> Result<Option<Details>, String> {
@@ -194,15 +212,36 @@ mod tests {
     use super::*;
     use crate::cve::cve;
     use crate::http::{Settings, client};
-    use crate::testing::Server;
+    use crate::testing::{Server, TempDir};
 
-    fn cvedb(server: &Server) -> CveDb {
+    fn patient(server: &Server, timeout: Duration, cache_dir: Option<&Path>) -> CveDb {
         let settings = Settings {
-            timeout: Duration::from_millis(300),
+            timeout,
             retries: 1,
         };
         let api = || Api::new("CVEDB", client().unwrap(), settings, 4).impatient();
-        CveDb::new(api(), api(), &server.url("/cvedb"), None)
+        CveDb::new(api(), api(), &server.url("/cvedb"), cache_dir)
+    }
+
+    fn cvedb(server: &Server) -> CveDb {
+        patient(server, Duration::from_millis(300), None)
+    }
+
+    #[tokio::test]
+    async fn a_question_it_is_silent_about_is_asked_again_with_more_time() {
+        let server = Server::start().await;
+        let dir = TempDir::new();
+        server.answer("/cvedb/cves", 0, "");
+        let short = Duration::from_millis(300);
+        for (timeout, asked) in [(short, 1), (short, 1), (short * 2, 2), (short, 2)] {
+            let cvedb = patient(&server, timeout, Some(dir.path()));
+            assert!(cvedb.of_product("a:b", "1.0.0").await.is_err());
+            cvedb.save().unwrap();
+            assert_eq!(server.asked("/cvedb/cves"), asked);
+        }
+        server.replace("/cvedb/cves", 200, r#"{"cves":[]}"#);
+        let cvedb = patient(&server, short * 60, Some(dir.path()));
+        assert_eq!(cvedb.of_product("a:b", "1.0.0").await, Ok(Vec::new()));
     }
 
     #[tokio::test]

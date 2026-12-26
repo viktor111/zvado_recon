@@ -18,7 +18,7 @@ use crate::files::{self, now};
 
 /// How the files are laid out. Raised when a change would make an older file
 /// mean something else, which is then ignored.
-const FORMAT: u32 = 1;
+const FORMAT: u32 = 2;
 
 /// For what may be a day old. Somewhat less than that, or a run at the same
 /// time each day would find the answers of the day before.
@@ -185,7 +185,7 @@ mod tests {
             "{",
             "[]",
             r#"{"format":999,"entries":{"a":{"at":1,"value":"x"}}}"#,
-            r#"{"format":1,"entries":{"a":{"at":1,"value":7}}}"#,
+            r#"{"format":2,"entries":{"a":{"at":1,"value":7}}}"#,
         ] {
             let dir = TempDir::new();
             fs::write(dir.path().join("test.json"), content).unwrap();
