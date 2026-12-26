@@ -29,15 +29,21 @@ and asks the sources below about the rest. No keys or accounts are needed.
 
 ## Install
 
-From a checkout:
-
 ```
-cargo install --path .
+cargo install zvado_recon
 ```
 
 The crate is called `zvado_recon`; the command it installs is `zrecon`.
 Building needs a C compiler, because the cryptography library (aws-lc) is
 compiled from source.
+
+To build from a checkout instead:
+
+```
+git clone https://github.com/viktor111/zvado_recon
+cd zvado_recon
+cargo install --path .
+```
 
 ## Usage
 
@@ -125,8 +131,9 @@ A card for each address with exploited CVEs or a high EPSS score follows.
 
 ## Software of a site
 
-`zss`, the stack scanner, tells what a site is built with. `zrecon stack` looks
-up each version that it found:
+[`zss`](https://github.com/viktor111/zvado_stack_scanner), the stack scanner,
+tells what a site is built with. `zrecon stack` looks up each version that it
+found:
 
 ```
 $ zss example.com -o json | zrecon stack -

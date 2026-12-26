@@ -4,6 +4,7 @@ version = "0.5.1"
 edition = "2024"
 description = "zrecon: look up what public sources know of an IP address, a domain, the software of a site or a project, or a CVE, and rank the vulnerabilities by what to fix first"
 license = "MIT OR Apache-2.0"
+repository = "https://github.com/viktor111/zvado_recon"
 readme = "README.md"
 keywords = ["cve", "epss", "kev", "recon", "security"]
 categories = ["command-line-utilities"]
