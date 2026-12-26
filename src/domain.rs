@@ -12,7 +12,7 @@ use crate::dns::Answer;
 use crate::host::{self, Slot, Status};
 use crate::sources::certlogs::Certificates;
 use crate::target::{Target, is_public};
-use crate::vuln::{Tier, count};
+use crate::vuln::{FailOn, Tier, count};
 
 /// Parts of names that tell of something not meant for the public, or not
 /// looked after: what a person would look at first.
@@ -146,9 +146,10 @@ impl Report {
         }
     }
 
-    /// Whether the lookup went through and showed no exploited CVE.
-    pub fn is_fine(&self) -> bool {
-        self.error.is_none() && self.hosts.iter().all(host::Report::is_fine)
+    /// Whether the lookup went through and showed nothing that `fail_on` is
+    /// about.
+    pub fn is_fine(&self, fail_on: FailOn) -> bool {
+        self.error.is_none() && self.hosts.iter().all(|host| host.is_fine(fail_on))
     }
 
     pub fn in_state(&self, state: State) -> impl Iterator<Item = &Name> {
@@ -483,7 +484,7 @@ mod tests {
         assert_eq!(hosts[1].0, "1.1.1.1");
         assert_eq!(hosts[1].1, ["both.site.test", "site.test", "www.site.test"]);
         assert_eq!(report.status(), Status::Exploited);
-        assert!(!report.is_fine());
+        assert!(!report.is_fine(FailOn::Exploited));
         assert_eq!(server.asked("/internetdb/1.1.1.1"), 1);
         assert_eq!(server.asked("/internetdb/10.0.0.5"), 0);
         assert_eq!(report.notes.len(), 1, "{:?}", report.notes);
@@ -506,7 +507,7 @@ mod tests {
             (6, &["site.test", "www.site.test"][..])
         );
         assert!(report.notes[0].starts_with("6 names were left out"));
-        assert!(report.is_fine());
+        assert!(report.is_fine(FailOn::Exploited));
     }
 
     #[tokio::test]
@@ -529,7 +530,12 @@ mod tests {
         server.answer("/crtsh/json", 200, &crtsh(&["www.site.test"]));
         let dns = name_server(&[("site.test", "FAILS", ""), ("www.site.test", "FAILS", "")]).await;
         let sources = sources_with_dns(&server, dns);
-        assert!(!look_up(&sources, "site.test", 9, &[]).await.0.is_fine());
+        assert!(
+            !look_up(&sources, "site.test", 9, &[])
+                .await
+                .0
+                .is_fine(FailOn::Exploited)
+        );
 
         server.replace("/crtsh/json", 403, "");
         server.answer("/certspotter/v1/issuances", 403, "");

@@ -2,7 +2,7 @@
 //! version, and which version is rid of it.
 
 use std::cmp::{Ordering, Reverse};
-use std::collections::{BTreeMap, BTreeSet, HashMap};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 
 use futures_util::future::join_all;
 use serde::Serialize;
@@ -13,7 +13,7 @@ use crate::host::Status;
 use crate::sources::kev::Entry;
 use crate::sources::osv::{Advisory, Package, Severity};
 use crate::version;
-use crate::vuln::{Tier, Vuln, count};
+use crate::vuln::{FailOn, Tier, Vuln, count};
 
 /// The last year whose CVEs are taken from CVEDB. The database that OSV has
 /// on server software starts in 2020, and is more exact from then on.
@@ -56,6 +56,8 @@ pub enum Why {
     /// As `3` for what is `3.7.1`.
     NotExact,
     NotCovered,
+    /// From a repository or a registry of someone's own.
+    Elsewhere,
 }
 
 impl Why {
@@ -64,6 +66,7 @@ impl Why {
             Why::NoVersion => "no version",
             Why::NotExact => "version not exact",
             Why::NotCovered => "no source covers it",
+            Why::Elsewhere => "not from the public registry",
         }
     }
 }
@@ -131,6 +134,8 @@ impl Flaw {
 #[derive(Debug, Clone, Serialize)]
 pub struct Warning {
     pub id: String,
+    /// What else it is called.
+    pub aliases: Vec<String>,
     /// Such as `unmaintained`.
     pub kind: String,
     pub summary: Option<String>,
@@ -181,10 +186,13 @@ impl Report {
         self.flaws().filter(|flaw| flaw.status == tier).count()
     }
 
-    /// Whether everything was looked up and nothing in it is exploited, as far
-    /// as anyone can say.
-    pub fn is_fine(&self) -> bool {
-        self.error.is_none() && self.flaws().all(|flaw| flaw.exploited == Some(false))
+    /// Whether everything was looked up and showed nothing that `fail_on` is
+    /// about. A warning is no failure.
+    pub fn is_fine(&self, fail_on: FailOn) -> bool {
+        self.error.is_none()
+            && self
+                .flaws()
+                .all(|flaw| !fail_on.is_met(flaw.status, flaw.exploited))
     }
 }
 
@@ -218,7 +226,14 @@ pub async fn look_up(sources: &Sources, requests: Vec<Request>) -> (Vec<Report>,
         ids.extend(cves(&names(advisory)));
     }
     let ids: Vec<CveId> = ids.into_iter().collect();
-    let findings = sources.intel.look_up(&ids).await;
+    let described: HashSet<CveId> = checked
+        .found
+        .values()
+        .flatten()
+        .filter(|advisory| advisory.severity.is_some())
+        .flat_map(|advisory| cves(&names(advisory)))
+        .collect();
+    let findings = sources.intel.look_up_except(&ids, &described).await;
     let vulns: HashMap<CveId, Vuln> = findings
         .vulns
         .into_iter()
@@ -362,6 +377,10 @@ fn merge<'a>(
         {
             Some(advisory) => warnings.push(Warning {
                 id: advisory.id.clone(),
+                aliases: names
+                    .into_iter()
+                    .filter(|name| *name != advisory.id)
+                    .collect(),
                 kind: advisory.informational.clone().unwrap_or_default(),
                 summary: advisory.summary.clone(),
             }),
@@ -421,7 +440,7 @@ fn flaw(
         kev: vuln.and_then(|vuln| vuln.kev.clone()),
         epss: vuln.and_then(|vuln| vuln.epss),
         epss_percentile: vuln.and_then(|vuln| vuln.epss_percentile),
-        severity: severity.max().or(cvss.map(Severity::from_cvss)),
+        severity: severity.max().max(cvss.map(Severity::from_cvss)),
         cvss,
         published: first(|advisory| &advisory.published)
             .or_else(|| vuln.and_then(|vuln| vuln.published.clone())),
@@ -536,7 +555,38 @@ mod tests {
         );
         assert_eq!(component.warnings[0].kind, "unmaintained");
         assert_eq!(report.status, Status::Exploited);
-        assert!(!report.is_fine());
+        assert!(!report.is_fine(FailOn::Exploited));
+    }
+
+    #[tokio::test]
+    async fn cvedb_is_asked_only_for_what_is_missing() {
+        let server = Server::start().await;
+        let records = r#"{"vulns":[
+            {"id":"GHSA-a","aliases":["CVE-2020-0001"],"database_specific":{"severity":"LOW"}},
+            {"id":"RUSTSEC-b","aliases":["CVE-2020-0002"]}]}"#;
+        server.answer("/osv/v1/query", 200, records);
+        server.kev(&["CVE-1999-0001"]);
+        server.epss(&[]);
+        for id in ["CVE-2020-0001", "CVE-2020-0002"] {
+            server.cvedb(id, r#"{"cvss":9.8,"kev":true}"#);
+        }
+        let severities = |report: &Report| -> Vec<Option<Severity>> {
+            report.flaws().map(|flaw| flaw.severity).collect()
+        };
+        let (report, _) = one(&server, vec![wanted("thing", "1.0.0")]).await;
+        assert_eq!(server.asked("/cvedb/cve/CVE-2020-0001"), 0);
+        assert_eq!(
+            severities(&report),
+            [Some(Severity::Critical), Some(Severity::Low)]
+        );
+
+        // Without the catalog, it has to say what is exploited.
+        for path in ["/kev", "/kev-copy"] {
+            server.replace(path, 403, "");
+        }
+        let (report, _) = one(&server, vec![wanted("thing", "1.0.0")]).await;
+        assert_eq!(server.asked("/cvedb/cve/CVE-2020-0001"), 1);
+        assert_eq!(report.in_tier(Tier::Exploited), 2);
     }
 
     #[tokio::test]
@@ -546,7 +596,7 @@ mod tests {
         let (report, _) = one(&server, vec![wanted("thing", "1.0.0")]).await;
         assert_eq!(report.status, Status::Exploited);
         assert!(report.components[0].flaws[0].malicious);
-        assert!(!report.is_fine());
+        assert!(!report.is_fine(FailOn::Exploited));
     }
 
     #[tokio::test]
@@ -571,7 +621,7 @@ mod tests {
 
         let (report, _) = one(&server, vec![wanted("good", "1.0.0")]).await;
         assert_eq!(report.status, Status::Clear);
-        assert!(report.is_fine());
+        assert!(report.is_fine(FailOn::Exploited));
         assert_eq!(one(&server, Vec::new()).await.0.status, Status::NoData);
     }
 
@@ -632,7 +682,7 @@ mod tests {
         server.epss(&[]);
         let (report, notes) = one(&server, vec![wanted("thing", "1.0.0")]).await;
         assert_eq!(report.flaws().next().unwrap().exploited, None);
-        assert!(!report.is_fine());
+        assert!(!report.is_fine(FailOn::Exploited));
         assert!(
             notes
                 .iter()

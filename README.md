@@ -1,8 +1,9 @@
 # zrecon
 
 `zrecon` looks up what public sources already know of an IP address, a domain,
-the software of a site or a CVE, and ranks the vulnerabilities by what to fix
-first: the ones that are being exploited, then the ones that are likely to be.
+the software of a site or a project, or a CVE, and ranks the vulnerabilities by
+what to fix first: the ones that are being exploited, then the ones that are
+likely to be.
 
 ```
 $ zrecon ip scanme.nmap.org
@@ -48,6 +49,7 @@ zrecon domain example.com                   # its subdomains, and where they lea
 zrecon domain example.com -o table          # one row per subdomain
 zrecon domain example.com --diff            # only what changed since last time
 zss example.com -o json | zrecon stack -    # the software zss finds on a site
+zrecon deps                                 # the packages of the project here
 zrecon cve CVE-2021-44228 CVE-2024-3094     # what is known of these CVEs
 trivy image nginx | zrecon cve -f -         # rank what another scanner found
 zrecon cve -f report.txt -o json            # for scripts
@@ -57,6 +59,8 @@ zrecon cve -f report.txt -o json            # for scripts
   per line, and `#` starts a comment.
 - **`zrecon domain`** takes domains (see [Domains](#domains)).
 - **`zrecon stack`** takes the JSON of `zss` (see [Software of a site](#software-of-a-site)).
+- **`zrecon deps`** takes lockfiles, or directories to search for them (see
+  [Packages of a project](#packages-of-a-project)).
 - **`zrecon cve`** takes CVE IDs. In a file, it finds every CVE that is named,
   whatever else the file holds: a report, a log, JSON.
 
@@ -68,6 +72,7 @@ zrecon cve -f report.txt -o json            # for scripts
 | `--all-addresses` | | `ip` only: look up all addresses of a name (at most 16), and not only the first |
 | `--limit <N>` | 500 | `domain` only: most names to check for each domain, those with the newest certificates first |
 | `-d, --diff` | | Show only what changed since the last run with this option (see [Changes](#changes)) |
+| `--fail-on <WHAT>` | `any` for `deps`, else `exploited` | What makes the exit code 1: `exploited`, `high-epss` or `any` |
 | `-a, --all` | | Show everything on the cards, and not only the most urgent |
 | `-o, --output <FORMAT>` | `card` | `card`, `table` or `json` |
 | `-t, --timeout <SECONDS>` | 10 | Time allowed for each request; crt.sh, which is slow, always has at least 45 |
@@ -124,15 +129,21 @@ $ zss example.com -o json | zrecon stack -
 │ Checked   nginx 1.18.0, jQuery 1.9.0                                         │
 │ Unchecked React (no version), IIS 10.0 (no source covers it)                 │
 │                                                                              │
+│ Checked   jQuery 1.9.0, nginx 1.18.0                                         │
+│ Unchecked React (no version), IIS 10.0 (no source covers it)                 │
+│                                                                              │
 │           nginx 1.18.0  30 known, fixed in 1.30.9                            │
-│ Fix now   CVE-2023-44487   EPSS 99.9%  CVSS  7.5  KEV 2023-10-10             │
-│ Next      CVE-2026-123007  EPSS 90.6%  CVSS  9.2                             │
-│           + 28 more (--all)                                                  │
+│ Fix now   CVE-2023-44487   EPSS 99.9%  high      KEV 2023-10-10  The HTTP/2… │
+│ Next      CVE-2026-123007  EPSS 90.6%  critical  NGINX ngx_http_v2_module v… │
+│           CVE-2026-42945   EPSS 69.8%  critical  NGINX ngx_http_rewrite_mod… │
+│           CVE-2021-23017   EPSS 53.5%  high      A security issue in nginx … │
+│           CVE-2026-27654   EPSS 30.5%  high      NGINX ngx_http_dav_module … │
+│           + 25 more (--all)                                                  │
 │                                                                              │
 │           jQuery 1.9.0  3 known, fixed in 3.5.0                              │
-│ Fix now   CVE-2020-11023  EPSS 84.9%  CVSS  6.9  KEV 2025-01-23              │
-│ Next      CVE-2019-11358  EPSS 86.8%  CVSS  6.1                              │
-│           CVE-2015-9251   EPSS 29.7%  CVSS  6.1                              │
+│ Fix now   CVE-2020-11023  EPSS 84.9%  moderate  KEV 2025-01-23  Potential X… │
+│ Next      CVE-2019-11358  EPSS 86.8%  moderate  XSS in jQuery as used in Dr… │
+│           CVE-2015-9251   EPSS 29.7%  moderate  Cross-Site Scripting (XSS) … │
 ╰──────────────────────────────────────────────────────────────────────────────╯
 ```
 
@@ -144,6 +155,46 @@ $ zss example.com -o json | zrecon stack -
   severity first.
 - CVEs from before 2020 come from CVEDB, which goes by version lists and not
   by ranges, and is less exact.
+
+## Packages of a project
+
+`zrecon deps` looks up every package that a project is locked to:
+
+```
+$ zrecon deps
+╭─ packages.lock.json ─────────────────────────────────────────── 1 HIGH EPSS ─╮
+│ Checked   Newtonsoft.Json 12.0.1, Serilog 3.1.1, System.Text.Json 8.0.0      │
+│                                                                              │
+│           Newtonsoft.Json 12.0.1  1 known, fixed in 13.0.1                   │
+│ Next      CVE-2024-21907  EPSS 32.9%  high      Improper Handling of Except… │
+│                                                                              │
+│           System.Text.Json 8.0.0  2 known, fixed in 8.0.5                    │
+│ Later     CVE-2024-43485  EPSS  3.1%  high      Microsoft Security Advisory… │
+│           CVE-2024-30105  EPSS  2.9%  high      Microsoft Security Advisory… │
+╰──────────────────────────────────────────────────────────────────────────────╯
+
+1 target looked up: 1 high EPSS
+```
+
+- It reads `Cargo.lock`, `package-lock.json`, `npm-shrinkwrap.json` and NuGet's
+  `packages.lock.json`. Directories are searched, but for hidden ones and
+  `node_modules`, `target` and `vendor`. Lockfiles of other kinds are named in
+  a note.
+- Only packages from crates.io and the npm registry are looked up. The names of
+  those from elsewhere stay on your machine. NuGet's lockfile does not say
+  where a package is from, so all of them are looked up.
+- **Warnings** are about packages that nobody maintains, or whose API is
+  unsound. They do not change the exit code.
+- A package that is itself malicious counts as exploited.
+- A lockfile also names what is only used for development, or on another
+  system. What is listed need not be a part of what you ship.
+
+As a check in CI, any known vulnerability fails the run. `--fail-on exploited`
+is less strict:
+
+```
+zrecon deps --fail-on exploited
+```
 
 ## Changes
 
@@ -203,8 +254,8 @@ while, so a note names them.
 
 | Code | Meaning |
 |---|---|
-| 0 | No CVE is known to be exploited |
-| 1 | One is, or a target could not be looked up, or no source could say whether a CVE is exploited |
+| 0 | Nothing was found that `--fail-on` is about: by default, a CVE that is exploited, and for `deps` any vulnerability |
+| 1 | Something was, or a target could not be looked up, or no source could say whether a CVE is exploited |
 | 2 | Usage error, or the results could not be written |
 
 With `--diff`, a target that was looked up before counts as fine when nothing
@@ -224,7 +275,7 @@ note on stderr and does not change the exit code.
 | Source | Gives | Refreshed | Kept for |
 |---|---|---|---|
 | [Shodan InternetDB](https://internetdb.shodan.io) | Ports, software, host names, CVEs of an address | Weekly | 20 hours |
-| [Shodan CVEDB](https://cvedb.shodan.io) | CVSS, description | Daily | 20 hours |
+| [Shodan CVEDB](https://cvedb.shodan.io) | CVSS, description, CVEs of old server software | Daily | 20 hours |
 | [EPSS](https://www.first.org/epss/) | How likely a CVE is to be exploited | Daily | 12 hours |
 | [CISA KEV](https://www.cisa.gov/known-exploited-vulnerabilities-catalog) | Which CVEs are exploited | As they are found | 6 hours |
 | [RIPEstat](https://stat.ripe.net) | The network of an address | | 7 days |
@@ -238,7 +289,9 @@ used in its place, and a note says so.
 **Terms of use.** InternetDB and CVEDB are free for non-commercial use only,
 commercial use of RIPEstat needs the RIPE NCC's written permission, and Cert
 Spotter without an account is for personal use and evaluation. That applies to
-whoever runs `zrecon`, whatever its own license allows.
+whoever runs `zrecon`, whatever its own license allows. `deps` needs none of
+these but CVEDB, and that only for a CVE whose severity OSV does not have, or
+when KEV or EPSS does not answer.
 
 **What others learn.** Each source sees what you ask it about: Shodan and RIPE
 the addresses, Shodan and FIRST the CVEs, crt.sh or Cert Spotter the domains,

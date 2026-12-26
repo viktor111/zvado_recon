@@ -159,6 +159,18 @@ fn card_width(style: Style) -> usize {
     style.width.clamp(MIN_CARD_WIDTH, MAX_CARD_WIDTH)
 }
 
+/// `text` in at most `room` columns. A path loses its start, as it says most at
+/// its end.
+fn title(text: &str, room: usize) -> String {
+    let is_path = text.contains('/') && !text.contains("://");
+    if !is_path || width(text) <= room {
+        return truncate(text, room);
+    }
+    let cuts = text.char_indices().map(|(index, _)| &text[index..]);
+    let end = cuts.into_iter().find(|end| width(end) < room);
+    format!("…{}", end.unwrap_or_default())
+}
+
 fn draw(out: &mut String, card: &Card, style: Style) {
     let color = style.color;
     let card_width = card_width(style);
@@ -168,7 +180,7 @@ fn draw(out: &mut String, card: &Card, style: Style) {
     // ╭─ title ──── BADGE ─╮ : eight columns of frame besides the three parts.
     let badge = card.badge.to_uppercase();
     let frame = 8 + width(&badge);
-    let title = truncate(&clean(&card.title), card_width - frame - 1);
+    let title = title(&clean(&card.title), card_width - frame - 1);
     let fill = "─".repeat(card_width - frame - width(&title));
     out.push_str(&format!(
         "{} {} {} {}\n",
@@ -332,6 +344,14 @@ mod tests {
             published: Some("2021-12-10".into()),
             summary: Some("Something is wrong.\nVery wrong.".into()),
         }
+    }
+
+    #[test]
+    fn a_long_path_keeps_its_end() {
+        assert_eq!(title("a/b/Cargo.lock", 14), "a/b/Cargo.lock");
+        assert_eq!(title("/home/me/code/Cargo.lock", 16), "…code/Cargo.lock");
+        assert_eq!(title("/日本/Cargo.lock", 14), "…本/Cargo.lock");
+        assert_eq!(title("long.name.example.com", 10), "long.name…");
     }
 
     #[test]

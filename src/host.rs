@@ -14,7 +14,7 @@ use crate::cve::CveId;
 use crate::sources::internetdb::{Host, software};
 use crate::sources::ripestat::Network;
 use crate::target::Target;
-use crate::vuln::{Tier, Vuln, count};
+use crate::vuln::{FailOn, Tier, Vuln, count};
 
 /// Names that are resolved at the same time.
 const RESOLVED_AT_ONCE: usize = 32;
@@ -115,10 +115,17 @@ impl Report {
         }
     }
 
-    /// Whether the lookup went through and showed no exploited CVE, and none
-    /// that may be exploited without anyone being able to say.
-    pub fn is_fine(&self) -> bool {
-        self.error.is_none() && self.vulns.iter().all(|vuln| vuln.exploited == Some(false))
+    /// Whether the lookup went through and showed nothing that `fail_on` is
+    /// about.
+    pub fn is_fine(&self, fail_on: FailOn) -> bool {
+        // What is listed need not be a CVE.
+        let is_clear = matches!(self.status, Status::Clear | Status::NoData);
+        self.error.is_none()
+            && (fail_on != FailOn::Any || is_clear)
+            && self
+                .vulns
+                .iter()
+                .all(|vuln| !fail_on.is_met(vuln.status, vuln.exploited))
     }
 
     /// Whether the address belongs to a CDN and not to the target.
@@ -371,7 +378,7 @@ fn address_notes(report: &Report) -> Vec<String> {
 }
 
 /// The first few of `items`, and how many more there are.
-fn name_some<T: ToString>(items: &[T]) -> String {
+pub fn name_some<T: ToString>(items: &[T]) -> String {
     let named: Vec<String> = items
         .iter()
         .take(MAX_NAMED)
@@ -437,7 +444,7 @@ mod tests {
         assert!(notes.is_empty(), "{notes:?}");
         let report = &reports[0];
         assert_eq!(report.status, Status::Exploited);
-        assert!(!report.is_fine());
+        assert!(!report.is_fine(FailOn::Exploited));
         assert_eq!(report.ports, [22, 443]);
         assert_eq!(report.software, ["apache http server 2.4.7"]);
         assert_eq!(report.network.as_ref().unwrap().prefix, "45.33.32.0/19");
@@ -455,7 +462,7 @@ mod tests {
         let server = server().await;
         let (reports, _) = run(&server, &["9.9.9.9"]).await;
         assert_eq!(reports[0].status, Status::NoData);
-        assert!(reports[0].is_fine());
+        assert!(reports[0].is_fine(FailOn::Exploited));
         assert!(reports[0].notes[0].contains("does not show that nothing is open"));
     }
 
@@ -465,7 +472,7 @@ mod tests {
         server.replace("/internetdb/45.33.32.156", 404, "<html>");
         let (reports, _) = run(&server, &["45.33.32.156"]).await;
         assert_eq!(reports[0].status, Status::Error);
-        assert!(!reports[0].is_fine());
+        assert!(!reports[0].is_fine(FailOn::Exploited));
         assert_eq!(
             reports[0].error.as_deref(),
             Some("InternetDB answered 404 Not Found")
@@ -501,7 +508,7 @@ mod tests {
         server.replace("/ripestat/prefix-overview/data.json", 403, "");
         let (reports, notes) = run(&server, &["45.33.32.156"]).await;
         assert_eq!(reports[0].status, Status::Clear);
-        assert!(reports[0].is_fine());
+        assert!(reports[0].is_fine(FailOn::Exploited));
         assert_eq!(
             notes,
             ["RIPEstat answered 403 Forbidden. The network is missing for 1 address."]
@@ -532,10 +539,10 @@ mod tests {
             200,
             r#"{"ports":[80],"vulns":["CVE-2026-0001"]}"#,
         );
-        assert!(run(&server, &["45.33.32.156"]).await.0[0].is_fine());
+        assert!(run(&server, &["45.33.32.156"]).await.0[0].is_fine(FailOn::Exploited));
         server.replace("/kev", 403, "");
         server.replace("/kev-copy", 403, "");
-        assert!(!run(&server, &["45.33.32.156"]).await.0[0].is_fine());
+        assert!(!run(&server, &["45.33.32.156"]).await.0[0].is_fine(FailOn::Exploited));
     }
 
     #[test]

@@ -77,6 +77,8 @@ impl Place {
 /// Something looked up, to be compared with the time before.
 pub struct Subject<R> {
     pub target: String,
+    /// What it is kept under, which is the same however it was asked for.
+    pub key: String,
     /// `None` when nothing could be found out.
     pub look: Option<Look>,
     /// What could not be found out.
@@ -334,16 +336,16 @@ impl Store {
                 merge(kept.look, look, now)
             }
         };
+        let path = self.path(&subject.key);
         let kept = Kept {
             format: FORMAT,
-            target: compared.target.clone(),
+            target: subject.key,
             at: now,
             look: Look {
                 names: known(&look.names),
                 ..look
             },
         };
-        let path = self.path(&compared.target);
         (compared, Some(Unsaved { path, kept }))
     }
 }
@@ -584,6 +586,7 @@ pub fn host_subjects(reports: Vec<host::Report>) -> Vec<Subject<host::Report>> {
             Some(subject) => subject.reports.push(report),
             None => subjects.push(Subject {
                 target: report.target.clone(),
+                key: report.target.clone(),
                 look: None,
                 errors: Vec::new(),
                 notes: Vec::new(),
@@ -603,6 +606,7 @@ pub fn domain_subject(report: domain::Report) -> Subject<domain::Report> {
     if let Some(error) = &report.error {
         return Subject {
             target: report.domain.clone(),
+            key: report.domain.clone(),
             look: None,
             errors: vec![error.clone()],
             notes: Vec::new(),
@@ -626,6 +630,7 @@ pub fn domain_subject(report: domain::Report) -> Subject<domain::Report> {
     }
     Subject {
         target: report.domain.clone(),
+        key: report.domain.clone(),
         look: Some(look),
         errors,
         notes: report.notes.clone(),
@@ -674,6 +679,7 @@ fn hosts(reports: &[host::Report], counts: impl Fn(&host::Report) -> bool) -> (L
 /// against it.
 pub fn component_subject(
     report: components::Report,
+    key: String,
     is_listed: bool,
 ) -> Subject<components::Report> {
     let mut place = Place::default();
@@ -694,6 +700,7 @@ pub fn component_subject(
     let unsure = doubt(unsure.count());
     Subject {
         target: report.target.clone(),
+        key,
         // Of a part that was not looked up, nothing can be said to be gone.
         look: report.error.is_none().then_some(look),
         errors: report.error.iter().cloned().chain(unsure).collect(),
@@ -716,6 +723,7 @@ pub fn vuln_subject(vulns: Vec<Vuln>) -> Subject<Vuln> {
     };
     Subject {
         target: "CVEs".into(),
+        key: "CVEs".into(),
         look: Some(Look {
             places: BTreeMap::from([(String::new(), place)]),
             partial: true,
@@ -801,6 +809,7 @@ mod tests {
         for (days, look) in (0..).zip(looks) {
             let subject = Subject {
                 target: "site.test".to_string(),
+                key: "site.test".to_string(),
                 look: Some(look),
                 errors: Vec::new(),
                 notes: Vec::new(),

@@ -25,7 +25,10 @@ pub fn component_cards(reports: &[Report], style: Style) -> String {
         let card = Card {
             title: report.target.clone(),
             badge: badge(report),
-            paint: status_paint(report.status),
+            paint: match report.status {
+                Status::Clear if warnings(report) > 0 => Paint::Yellow,
+                status => status_paint(status),
+            },
             rows: rows(report, style),
         };
         draw(&mut out, &card, style);
@@ -50,8 +53,14 @@ fn badge(report: &Report) -> String {
         Status::Exploited => format!("{} {label}", report.in_tier(Tier::Exploited)),
         Status::HighEpss => format!("{} {label}", report.in_tier(Tier::HighEpss)),
         Status::Known => format!("{} known", report.flaws().count()),
+        Status::Clear if warnings(report) > 0 => count(warnings(report), "warning"),
         _ => label.to_string(),
     }
+}
+
+fn warnings(report: &Report) -> usize {
+    let components = report.components.iter();
+    components.map(|component| component.warnings.len()).sum()
 }
 
 fn rows(report: &Report, style: Style) -> Vec<Row> {
@@ -176,26 +185,36 @@ fn component_rows(component: &Component, style: Style) -> Vec<Row> {
             "Warning",
             vec![
                 span(&warning.kind, Paint::Yellow),
-                dim(&format!("  {}", warning.id)),
+                plain(&format!("  {}", warning.id)),
+                dim(&beginning(warning.summary.as_deref())),
             ],
         ));
     }
     rows
 }
 
+/// The start of a description, to be cut off where the row ends.
+fn beginning(summary: Option<&str>) -> String {
+    let words: Vec<&str> = summary.unwrap_or_default().split_whitespace().collect();
+    match words.is_empty() {
+        true => String::new(),
+        false => format!("  {}", words.join(" ")),
+    }
+}
+
 fn flaw_spans(flaw: &Flaw, id_width: usize) -> Vec<super::Span> {
     let id = format!("{:<id_width$}", clean(&flaw.id));
-    let severity = flaw.severity.map_or("n/a", |severity| severity.label());
     let mut spans = vec![span(&id, tier_paint(flaw.status))];
     if flaw.malicious {
         spans.push(span("  the package is malicious", Paint::Red));
         return spans;
     }
-    spans.push(plain(&format!("  EPSS {:>5}", percent(flaw.epss))));
-    spans.push(plain(&match flaw.cvss {
-        Some(cvss) => format!("  CVSS {cvss:>4.1}"),
-        None => format!("  {severity:<9}"),
-    }));
+    // With neither, the row has more room for the description.
+    if flaw.epss.is_some() || flaw.severity.is_some() {
+        let severity = flaw.severity.map_or("n/a", |severity| severity.label());
+        spans.push(plain(&format!("  EPSS {:>5}", percent(flaw.epss))));
+        spans.push(plain(&format!("  {severity:<8}")));
+    }
     if flaw.exploited == Some(true) {
         let since = flaw.kev.as_ref().map(|kev| format!(" {}", kev.added));
         spans.push(plain(&format!("  KEV{}", since.unwrap_or_default())));
@@ -203,6 +222,7 @@ fn flaw_spans(flaw: &Flaw, id_width: usize) -> Vec<super::Span> {
     if flaw.kev.as_ref().is_some_and(|kev| kev.ransomware) {
         spans.push(span("  ransomware", Paint::Red));
     }
+    spans.push(dim(&beginning(flaw.summary.as_deref())));
     spans
 }
 
@@ -331,10 +351,12 @@ mod tests {
         let flaws = vec![
             Flaw {
                 epss: Some(0.944),
-                cvss: Some(9.8),
                 ..flaw("CVE-2021-0001", Tier::Exploited, Some("1.2.0"))
             },
-            flaw("GHSA-aaaa-bbbb-cccc", Tier::Known, None),
+            Flaw {
+                summary: Some("Something that is far too long to be on one row".into()),
+                ..flaw("GHSA-aaaa-bbbb-cccc", Tier::Known, None)
+            },
         ];
         let mut report = report(
             Status::Exploited,
@@ -346,8 +368,9 @@ mod tests {
                 Component {
                     warnings: vec![Warning {
                         id: "RUSTSEC-2024-0375".into(),
+                        aliases: Vec::new(),
                         kind: "unmaintained".into(),
-                        summary: None,
+                        summary: Some("`atty` is\nunmaintained".into()),
                     }],
                     ..component("atty", Vec::new())
                 },
@@ -370,11 +393,11 @@ mod tests {
 │                                                                              │
 │           lodash 1.0.0  2 known, 1 of them fixed in 1.2.0                    │
 │           at https://api.site.test/                                          │
-│ Fix now   CVE-2021-0001        EPSS 94.4%  CVSS  9.8  KEV                    │
-│ Later     GHSA-aaaa-bbbb-cccc  EPSS   n/a  high                              │
+│ Fix now   CVE-2021-0001        EPSS 94.4%  high      KEV                     │
+│ Later     GHSA-aaaa-bbbb-cccc  EPSS   n/a  high      Something that is far … │
 │                                                                              │
 │           atty 1.0.0                                                         │
-│ Warning   unmaintained  RUSTSEC-2024-0375                                    │
+│ Warning   unmaintained  RUSTSEC-2024-0375  `atty` is unmaintained            │
 ╰──────────────────────────────────────────────────────────────────────────────╯
 
 1 target looked up: 1 exploited

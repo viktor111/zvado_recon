@@ -1,9 +1,10 @@
-//! Looks up what public sources know of IP addresses, domains and CVEs, and
-//! ranks the vulnerabilities by what to deal with first.
+//! Looks up what public sources know of IP addresses, domains, software and
+//! CVEs, and ranks the vulnerabilities by what to deal with first.
 
 mod cache;
 mod components;
 mod cve;
+mod deps;
 mod diff;
 mod dns;
 mod domain;
@@ -45,7 +46,7 @@ use crate::sources::kev::Kev;
 use crate::sources::osv::Osv;
 use crate::sources::ripestat::RipeStat;
 use crate::target::Target;
-use crate::vuln::{Intel, Vuln};
+use crate::vuln::{FailOn, Intel, Vuln};
 
 /// Card width when the terminal's cannot be determined.
 const DEFAULT_WIDTH: usize = 80;
@@ -57,15 +58,16 @@ const MAX_QUOTED_TARGET: usize = 80;
 /// for each domain.
 const CRTSH_TIMEOUT: Duration = Duration::from_secs(45);
 
-/// Look up what public sources know of an IP address, a domain or a CVE, and
-/// rank the vulnerabilities by what to fix first.
+/// Look up what public sources know of an IP address, a domain, the software of
+/// a site or a project, or a CVE, and rank the vulnerabilities by what to fix
+/// first.
 ///
 /// Nothing is sent to the addresses themselves. The sources are asked about
 /// them: Shodan InternetDB and CVEDB, EPSS, the CISA KEV catalog, RIPEstat,
 /// OSV.dev and the certificate logs.
 ///
-/// Exits with 0 when no CVE is known to be exploited, 1 when one is or when
-/// that could not be found out, and 2 on a usage error. With --diff, what was
+/// Exits with 0 when nothing was found that --fail-on is about, 1 when
+/// something was or when that could not be found out, and 2 on a usage error. With --diff, what was
 /// looked up before counts as fine when nothing changed.
 #[derive(Parser)]
 #[command(name = "zrecon", version)]
@@ -123,6 +125,12 @@ enum Command {
         #[arg(value_name = "PATH")]
         file: PathBuf,
     },
+    /// Look up the packages that a project is locked to: Cargo, npm and NuGet
+    Deps {
+        /// Lockfiles, or directories to search for them
+        #[arg(value_name = "PATH", default_value = ".")]
+        paths: Vec<PathBuf>,
+    },
 }
 
 #[derive(Args)]
@@ -134,6 +142,16 @@ struct Common {
     /// Show only what changed since the last run with this option
     #[arg(short, long, global = true)]
     diff: bool,
+
+    /// What makes the exit code 1 [default: any for deps, exploited for the others]
+    #[arg(
+        long,
+        global = true,
+        value_enum,
+        value_name = "WHAT",
+        conflicts_with = "diff"
+    )]
+    fail_on: Option<FailOn>,
 
     /// Output format
     #[arg(short, long, global = true, value_enum, default_value_t = Format::Card)]
@@ -154,9 +172,9 @@ struct Common {
 
 #[derive(Clone, Copy, ValueEnum)]
 enum Format {
-    /// Each address or CVE drawn as a card
+    /// Each target or CVE drawn as a card
     Card,
-    /// One row per address or CVE
+    /// One row per target, name, component or CVE
     Table,
     /// Machine-readable array
     Json,
@@ -338,11 +356,21 @@ fn print(outcome: Outcome) -> Result<bool> {
     Ok(outcome.fine)
 }
 
+/// How the results are wanted.
+#[derive(Clone, Copy)]
+struct How {
+    format: Format,
+    style: Style,
+    fail_on: Option<FailOn>,
+}
+
 /// How the reports of one command are shown.
 struct Show<R> {
     cards: fn(&[R], Style) -> String,
     table: fn(&[R], bool) -> String,
-    is_fine: fn(&R) -> bool,
+    is_fine: fn(&R, FailOn) -> bool,
+    /// What makes a run fail unless told otherwise.
+    fail_on: FailOn,
 }
 
 impl<R: Serialize> Show<R> {
@@ -354,11 +382,16 @@ impl<R: Serialize> Show<R> {
         }
     }
 
-    fn plain(&self, reports: &[R], notes: Vec<String>, format: Format, style: Style) -> Outcome {
+    fn are_fine(&self, reports: &[R], how: How) -> bool {
+        let fail_on = how.fail_on.unwrap_or(self.fail_on);
+        reports.iter().all(|report| (self.is_fine)(report, fail_on))
+    }
+
+    fn plain(&self, reports: &[R], notes: Vec<String>, how: How) -> Outcome {
         Outcome {
-            text: self.all(reports, format, style),
+            text: self.all(reports, how.format, how.style),
             notes,
-            fine: reports.iter().all(self.is_fine),
+            fine: self.are_fine(reports, how),
             unsaved: Vec::new(),
         }
     }
@@ -370,9 +403,9 @@ impl<R: Serialize> Show<R> {
         store: &Store,
         subjects: Vec<(Subject<R>, diff::Before)>,
         mut notes: Vec<String>,
-        format: Format,
-        style: Style,
+        how: How,
     ) -> Outcome {
+        let How { format, style, .. } = how;
         let now = files::now();
         let mut unsaved = Vec::new();
         let mut compared = Vec::new();
@@ -392,7 +425,7 @@ impl<R: Serialize> Show<R> {
         }
         let fine = compared.iter().all(|result| match result.is_compared {
             true => result.is_fine(),
-            false => result.reports.iter().all(self.is_fine),
+            false => self.are_fine(&result.reports, how),
         });
 
         let mut text = String::new();
@@ -436,25 +469,35 @@ impl<R: Serialize> Show<R> {
 const VULNS: Show<Vuln> = Show {
     cards: |vulns, style| output::vuln_cards(vulns, style),
     table: |vulns, color| output::vuln_table(vulns, color),
-    is_fine: |vuln| vuln.exploited == Some(false),
+    is_fine: |vuln, fail_on| !fail_on.is_met(vuln.status, vuln.exploited),
+    fail_on: FailOn::Exploited,
 };
 
 const HOSTS: Show<host::Report> = Show {
     cards: |reports, style| output::host_cards(reports, style),
     table: |reports, color| output::host_table(reports, color),
     is_fine: host::Report::is_fine,
+    fail_on: FailOn::Exploited,
 };
 
 const DOMAINS: Show<domain::Report> = Show {
     cards: |reports, style| output::domain_cards(reports, style),
     table: |reports, color| output::domain_table(reports, color),
     is_fine: domain::Report::is_fine,
+    fail_on: FailOn::Exploited,
 };
 
 const COMPONENTS: Show<components::Report> = Show {
     cards: |reports, style| output::component_cards(reports, style),
     table: |reports, color| output::component_table(reports, color),
     is_fine: components::Report::is_fine,
+    fail_on: FailOn::Exploited,
+};
+
+/// As a check in CI, which has to hear of everything.
+const DEPS: Show<components::Report> = Show {
+    fail_on: FailOn::Any,
+    ..COMPONENTS
 };
 
 async fn run(cli: &Cli, sources: &Sources, state_dir: Option<&Path>) -> Result<Outcome> {
@@ -465,13 +508,17 @@ async fn run(cli: &Cli, sources: &Sources, state_dir: Option<&Path>) -> Result<O
         let dir = state_dir.context("--diff has nowhere to keep results: no home directory")?;
         Ok(Some(Store::new(dir, command)))
     };
-    let format = cli.common.output;
     let color = io::stdout().is_terminal() && std::env::var_os("NO_COLOR").is_none();
     let style = Style {
         width: terminal_size::terminal_size()
             .map_or(DEFAULT_WIDTH, |(width, _)| usize::from(width.0)),
         color,
         all: cli.common.all,
+    };
+    let how = How {
+        format: cli.common.output,
+        style,
+        fail_on: cli.common.fail_on,
     };
 
     let mut outcome = match &cli.command {
@@ -484,9 +531,9 @@ async fn run(cli: &Cli, sources: &Sources, state_dir: Option<&Path>) -> Result<O
                 Some(store) if !found.vulns.is_empty() => {
                     let subject = diff::vuln_subject(found.vulns);
                     let before = store.read(&subject.target);
-                    VULNS.changes(&store, vec![(subject, before)], notes, format, style)
+                    VULNS.changes(&store, vec![(subject, before)], notes, how)
                 }
-                _ => VULNS.plain(&found.vulns, notes, format, style),
+                _ => VULNS.plain(&found.vulns, notes, how),
             }
         }
         Command::Ip {
@@ -510,9 +557,9 @@ async fn run(cli: &Cli, sources: &Sources, state_dir: Option<&Path>) -> Result<O
                             (subject, before)
                         })
                         .collect();
-                    HOSTS.changes(&store, subjects, notes, format, style)
+                    HOSTS.changes(&store, subjects, notes, how)
                 }
-                None => HOSTS.plain(&reports, notes, format, style),
+                None => HOSTS.plain(&reports, notes, how),
             }
         }
         Command::Domain {
@@ -545,11 +592,11 @@ async fn run(cli: &Cli, sources: &Sources, state_dir: Option<&Path>) -> Result<O
                             Some((diff::domain_subject(report), before?))
                         })
                         .collect();
-                    DOMAINS.changes(&store, subjects, notes, format, style)
+                    DOMAINS.changes(&store, subjects, notes, how)
                 }
                 None => {
                     let reports: Vec<_> = found.into_iter().map(|(report, _)| report).collect();
-                    DOMAINS.plain(&reports, notes, format, style)
+                    DOMAINS.plain(&reports, notes, how)
                 }
             }
         }
@@ -564,12 +611,34 @@ async fn run(cli: &Cli, sources: &Sources, state_dir: Option<&Path>) -> Result<O
                         .into_iter()
                         .map(|report| {
                             let before = store.read(&report.target);
-                            (diff::component_subject(report, true), before)
+                            let key = report.target.clone();
+                            (diff::component_subject(report, key, true), before)
                         })
                         .collect();
-                    COMPONENTS.changes(&store, subjects, notes, format, style)
+                    COMPONENTS.changes(&store, subjects, notes, how)
                 }
-                None => COMPONENTS.plain(&reports, notes, format, style),
+                None => COMPONENTS.plain(&reports, notes, how),
+            }
+        }
+        Command::Deps { paths } => {
+            let found = deps::find(paths).map_err(anyhow::Error::msg)?;
+            let store = store("deps")?;
+            let mut requests = Vec::new();
+            for path in &found.lockfiles {
+                requests.push(deps::read(path, &read_text(path)?));
+            }
+            let (reports, more) = components::look_up(sources, requests).await;
+            let notes = found.notes().into_iter().chain(more).collect();
+            match store {
+                Some(store) => {
+                    let subjects = found.lockfiles.iter().zip(reports).map(|(path, report)| {
+                        let key = deps::key(path);
+                        let before = store.read(&key);
+                        (diff::component_subject(report, key, false), before)
+                    });
+                    DEPS.changes(&store, subjects.collect(), notes, how)
+                }
+                None => DEPS.plain(&reports, notes, how),
             }
         }
     };
@@ -866,6 +935,67 @@ mod tests {
             assert_eq!(json[0]["changes"].as_array().unwrap().len(), changed);
             assert_eq!(json[0]["reports"][0]["id"], "CVE-2021-44228");
         }
+    }
+
+    #[tokio::test]
+    async fn what_makes_a_run_fail_can_be_chosen() {
+        let server = Server::start().await;
+        server.kev(&["CVE-2021-0001"]);
+        server.epss(&[("CVE-2021-0002", "0.5"), ("CVE-2021-0003", "0.01")]);
+        for (id, exploited, high_epss, any) in [
+            ("CVE-2021-0001", false, false, false),
+            ("CVE-2021-0002", true, false, false),
+            ("CVE-2021-0003", true, true, false),
+        ] {
+            assert_eq!(outcome(&server, &["cve", id]).await.fine, exploited);
+            for (what, fine) in [
+                ("exploited", exploited),
+                ("high-epss", high_epss),
+                ("any", any),
+            ] {
+                let run = outcome(&server, &["cve", id, "--fail-on", what]).await;
+                assert_eq!(run.fine, fine, "{id} {what}");
+            }
+        }
+        let both = ["cve", "CVE-2021-0001", "--diff", "--fail-on", "any"];
+        assert_eq!(parse(&both).err(), Some(ErrorKind::ArgumentConflict));
+    }
+
+    #[tokio::test]
+    async fn any_known_flaw_in_a_dependency_fails_the_run() {
+        let dir = TempDir::new();
+        let state = TempDir::new();
+        let lockfile = |version: &str| {
+            let text = format!(
+                r#"{{"lockfileVersion":3,"packages":{{"node_modules/lodash":{{"version":"{version}"}}}}}}"#
+            );
+            std::fs::write(dir.path().join("package-lock.json"), text).unwrap();
+        };
+        let server = Server::start().await;
+        server.answer("/osv/v1/query", 200, "{}");
+        let known = r#"{"vulns":[{"id":"GHSA-1","database_specific":{"severity":"LOW"}}]}"#;
+        server.answer_about("/osv/v1/query", "4.17.20", 200, known);
+        let path = dir.path().to_str().unwrap();
+
+        lockfile("4.17.20");
+        assert!(!outcome(&server, &["deps", path]).await.fine);
+        assert!(
+            outcome(&server, &["deps", path, "--fail-on", "exploited"])
+                .await
+                .fine
+        );
+        assert!(!changes(&server, &state, &["deps", path]).await.fine);
+        // However the path is written, it is the same project.
+        let other = format!("{path}/./package-lock.json");
+        let run = changes(&server, &state, &["deps", &other]).await;
+        assert!(run.fine, "{}", run.text);
+        lockfile("4.17.21");
+        assert!(outcome(&server, &["deps", path]).await.fine);
+        let run = changes(&server, &state, &["deps", path]).await;
+        assert!(run.text.contains("GHSA-1 in lodash"), "{}", run.text);
+
+        std::fs::write(dir.path().join("package-lock.json"), "{").unwrap();
+        assert!(!outcome(&server, &["deps", path]).await.fine);
     }
 
     #[tokio::test]

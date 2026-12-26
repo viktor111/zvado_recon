@@ -2,8 +2,9 @@
 //! with first.
 
 use std::cmp::Ordering;
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 
+use clap::ValueEnum;
 use serde::{Deserialize, Serialize};
 
 use crate::cve::CveId;
@@ -39,6 +40,30 @@ impl Tier {
             Tier::Known => "known",
             Tier::Unknown => "unknown",
         }
+    }
+}
+
+/// What makes a run fail, apart from what could not be found out.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, ValueEnum)]
+pub enum FailOn {
+    /// A vulnerability that is exploited
+    Exploited,
+    /// That, or one with an EPSS score of 10% or more
+    HighEpss,
+    /// Any vulnerability
+    Any,
+}
+
+impl FailOn {
+    /// `exploited` is `None` when no source could say, which may always be
+    /// the worst.
+    pub fn is_met(self, status: Tier, exploited: Option<bool>) -> bool {
+        let from = match self {
+            FailOn::Exploited => Tier::Exploited,
+            FailOn::HighEpss => Tier::HighEpss,
+            FailOn::Any => Tier::Unknown,
+        };
+        exploited.is_none() || status <= from
     }
 }
 
@@ -133,6 +158,13 @@ pub struct Findings {
 
 impl Intel {
     pub async fn look_up(&self, ids: &[CveId]) -> Findings {
+        self.look_up_except(ids, &HashSet::new()).await
+    }
+
+    /// The same, without asking CVEDB about `described`: those whose severity
+    /// is known from elsewhere. It is asked all the same when it has to stand
+    /// in for another source.
+    pub async fn look_up_except(&self, ids: &[CveId], described: &HashSet<CveId>) -> Findings {
         if ids.is_empty() {
             return Findings::default();
         }
@@ -155,6 +187,7 @@ impl Intel {
         let order: Vec<CveId> = assemble(&HashMap::new())
             .iter()
             .map(|vuln| vuln.id)
+            .filter(|id| catalog.is_err() || scores.error.is_some() || !described.contains(id))
             .collect();
         let details = self.cvedb.details(&order).await;
         let vulns = assemble(&details.found);

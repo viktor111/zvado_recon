@@ -1,8 +1,8 @@
 [package]
 name = "zvado_recon"
-version = "0.4.0"
+version = "0.5.0"
 edition = "2024"
-description = "zrecon: look up what public sources know of an IP address, a domain, the software of a site or a CVE, and rank the vulnerabilities by what to fix first"
+description = "zrecon: look up what public sources know of an IP address, a domain, the software of a site or a project, or a CVE, and rank the vulnerabilities by what to fix first"
 license = "MIT OR Apache-2.0"
 readme = "README.md"
 keywords = ["cve", "epss", "kev", "recon", "security"]
@@ -23,6 +23,7 @@ serde = { version = "1.0.230", features = ["derive"] }
 serde_json = "1.0.157"
 terminal_size = "0.4.4"
 tokio = { version = "1.55.0", features = ["rt-multi-thread", "macros", "net", "time", "sync"] }
+toml = { version = "1.2.3", default-features = false, features = ["std", "parse", "serde"] }
 unicode-width = "0.2.3"
 url = "2.5.9"
 
